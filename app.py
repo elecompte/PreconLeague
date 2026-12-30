@@ -4,6 +4,7 @@ from urllib.parse import urlparse, urlencode, parse_qs, quote
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import URLError
 from pathlib import Path
+from datetime import date, datetime
 from contextlib import closing
 DB=os.getenv('DB_PATH','/data/league.db'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); PORT=int(os.getenv('PORT','8080'))
 if not PASSWORD: raise SystemExit('Set ADMIN_PASSWORD before starting')
@@ -19,11 +20,16 @@ with closing(connect()) as c, c:
  if 'active' not in columns: c.execute('ALTER TABLE players ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
  c.executescript('CREATE TABLE IF NOT EXISTS accounts(player_id INTEGER PRIMARY KEY REFERENCES players(id), username TEXT NOT NULL UNIQUE COLLATE NOCASE, salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS login_sessions(token TEXT PRIMARY KEY, player_id INTEGER REFERENCES players(id), expires INTEGER NOT NULL); DELETE FROM login_sessions WHERE expires < '+str(int(time.time()))+'; DELETE FROM sessions;')
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
+with closing(connect()) as c, c:
+ c.execute("CREATE TABLE IF NOT EXISTS game_imports(source_key TEXT PRIMARY KEY, game_id INTEGER NOT NULL UNIQUE REFERENCES games(id) ON DELETE CASCADE, metadata TEXT NOT NULL)")
 def settings(c): return json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
 def state(c):
  d={'settings':settings(c)}
  for table in ['players','games','upgrades']: d[table]=[dict(r) for r in c.execute('SELECT * FROM '+table+' ORDER BY id')]
- for g in d['games']: g['results']=json.loads(g['results'])
+ imports={r['game_id']:json.loads(r['metadata']) for r in c.execute('SELECT game_id,metadata FROM game_imports')}
+ for g in d['games']:
+  g['results']=json.loads(g['results'])
+  g['imported']=imports.get(g['id'])
  return d
 def require(v,msg):
  if not v: raise ValueError(msg)
@@ -207,6 +213,56 @@ def backfill_art(c,players):
    print('Artwork backfill failed for player',player['id'],str(e),flush=True)
    player['art']=''
    player['art_error']='Server could not download artwork'
+def sync_authorized(headers):
+ secret=os.getenv('LEAGUE_SYNC_TOKEN','')
+ supplied=headers.get('Authorization','')
+ return len(secret)>=32 and hmac.compare_digest(supplied.encode(),('Bearer '+secret).encode())
+def sync_game(c,d):
+ key=string(d['source_key'],180)
+ require(re.fullmatch(r'(convoke|manual):[0-9a-f-]{36}',key),'Invalid source game ID')
+ s=settings(c); week=integer(d['week'],1,s['weeks'])
+ stamp=string(d['played_on'],40); datetime.fromisoformat(stamp.replace('Z','+00:00'))
+ notes=string(d.get('notes',''),5000)
+ rows=d['players']; require(isinstance(rows,list) and 2<=len(rows)<=4,'Map 2–4 league players')
+ draw=d.get('draw',False); require(type(draw) is bool,'Invalid draw')
+ ids=set(); winner_count=0; lineup=[]
+ for row in rows:
+  pid=integer(row['player'],1,10**9)
+  require(pid not in ids and c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Map each participant to a different active league player')
+  ids.add(pid); win=row['winner']; require(type(win) is bool,'Invalid winner'); winner_count+=int(win)
+  lineup.append({'player':pid,'winner':win,'commander':string(row.get('commander',''),240)})
+ require(winner_count==(0 if draw else 1),'Record exactly one winner or an explicit draw before syncing')
+ existing=c.execute('SELECT game_id FROM game_imports WHERE source_key=?',(key,)).fetchone()
+ old={}
+ if existing:
+  record=c.execute('SELECT results FROM games WHERE id=?',(existing['game_id'],)).fetchone()
+  old={r['player']:r for r in json.loads(record['results'])}
+  require(set(old)==ids,'This source game is already linked to a different league lineup. Remove the existing league game before remapping.')
+ rules={r['id']:r for r in s['scoring']}
+ results=[]
+ for p in lineup:
+  previous=old.get(p['player'])
+  awards=[]
+  if previous:
+   for a in previous['awards']:
+    a=dict(a)
+    if a['id']=='play': a['count']=1
+    if a['id']=='win': a['count']=int(p['winner'])
+    awards.append(a)
+  else:
+   for rid,rule in rules.items():
+    awards.append({'id':rid,'name':rule['name'],'points':rule['points'],'count':1 if rid=='play' else int(p['winner']) if rid=='win' else 0})
+  results.append({'player':p['player'],'winner':p['winner'],'awards':awards,'total':sum(a['count']*a['points'] for a in awards)})
+ meta={'source':'PodMetrics','title':string(d.get('title',''),160),'played_on':stamp,'draw':draw,'players':lineup}
+ for k in ('duration','turns','bracket'):
+  v=d.get(k); meta[k]=None if v is None else integer(v,1,5 if k=='bracket' else 100000)
+ if existing:
+  gid=existing['game_id']; c.execute('UPDATE games SET week=?,date=?,notes=?,results=? WHERE id=?',(week,stamp[:10],notes,json.dumps(results),gid))
+  c.execute('UPDATE game_imports SET metadata=? WHERE game_id=?',(json.dumps(meta),gid))
+ else:
+  gid=c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,stamp[:10],notes,json.dumps(results))).lastrowid
+  c.execute('INSERT INTO game_imports VALUES(?,?,?)',(key,gid,json.dumps(meta)))
+ return {'ok':True,'game_id':gid,'updated':bool(existing)}
 class Handler(BaseHTTPRequestHandler):
  def reply(self,status,data,headers={}):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
@@ -224,6 +280,11 @@ class Handler(BaseHTTPRequestHandler):
   return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
+  if p=='/api/integration/roster':
+   if not sync_authorized(self.headers): return self.reply(403,{'error':'Invalid integration token'})
+   with closing(connect()) as c:
+    week=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1
+    return self.reply(200,{'players':[dict(r) for r in c.execute('SELECT id,name,commander FROM players WHERE active=1 ORDER BY name')],'weeks':settings(c)['weeks'],'week':week})
   if p.startswith('/art/'):
    if not re.fullmatch(r'/art/[0-9a-f]{64}\.jpg',p): return self.reply(404,{'error':'Not found'})
    path=ART_CACHE/Path(p).name
@@ -277,6 +338,16 @@ class Handler(BaseHTTPRequestHandler):
   try:
    require(self.headers.get('Content-Type','').split(';')[0]=='application/json','JSON required'); n=int(self.headers.get('Content-Length',0)); require(0<n<=1000000,'Invalid request size'); d=json.loads(self.rfile.read(n)); p=urlparse(self.path).path
    with closing(connect()) as c, c:
+    if p in ('/api/integration/game','/api/integration/unlink'):
+     if not sync_authorized(self.headers): return self.reply(403,{'error':'Invalid integration token'})
+     c.execute('BEGIN IMMEDIATE')
+     if p.endswith('/unlink'):
+      key=string(d['source_key'],180)
+      linked=c.execute('SELECT game_id FROM game_imports WHERE source_key=?',(key,)).fetchone()
+      if linked: c.execute('DELETE FROM games WHERE id=?',(linked['game_id'],))
+      result={'ok':True,'removed':bool(linked)}
+     else: result=sync_game(c,d)
+     c.commit(); return self.reply(200,result)
     if p=='/api/login':
      if not allow_login(self.client_address[0]): return self.reply(429,{'error':'Too many login attempts. Try again in a minute.'})
      password=d.get('password',''); username=string(d.get('username','admin'),64)
@@ -355,6 +426,16 @@ class Handler(BaseHTTPRequestHandler):
        require(rid in rules,'Unknown score rule'); integer(count,0,100); rule=rules[rid]; awards.append({'name':rule['name'],'count':count,'points':rule['points'],'id':rid})
       results.append({'player':pid,'awards':awards,'total':sum(a['count']*a['points'] for a in awards)})
      require(sum(a['count'] for r in results for a in r['awards'] if a['id']=='win')<=1,'Only one winner per game'); c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,string(d['date'],20),string(d.get('notes',''),2000),json.dumps(results)))
+    elif p=='/api/game-awards':
+     gid=integer(d['id'],1,10**9)
+     record=c.execute('SELECT results FROM games WHERE id=?',(gid,)).fetchone(); require(record,'Unknown game')
+     results=json.loads(record['results']); updates=d['counts']; require(isinstance(updates,dict),'Invalid awards')
+     for row in results:
+      counts=updates.get(str(row['player']),{})
+      for a in row['awards']:
+       if a['id'] not in ('play','win') and a['id'] in counts: a['count']=integer(counts[a['id']],0,100)
+      row['total']=sum(a['points']*a['count'] for a in row['awards'])
+     c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
     elif p=='/api/upgrade':
      pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player'); old=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall(); allrows=[(r['week'],r['cost']) for r in old]+[(week,cost)]
      for w in range(2,s['weeks']+1):
