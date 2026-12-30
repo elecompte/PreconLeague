@@ -16,6 +16,7 @@ with closing(connect()) as c, c:
  columns={r['name'] for r in c.execute('PRAGMA table_info(players)')}
  for column in ('commander','art','card_url','artist'):
   if column not in columns: c.execute("ALTER TABLE players ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''")
+ if 'active' not in columns: c.execute('ALTER TABLE players ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
  c.executescript('CREATE TABLE IF NOT EXISTS accounts(player_id INTEGER PRIMARY KEY REFERENCES players(id), username TEXT NOT NULL UNIQUE COLLATE NOCASE, salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS login_sessions(token TEXT PRIMARY KEY, player_id INTEGER REFERENCES players(id), expires INTEGER NOT NULL); DELETE FROM login_sessions WHERE expires < '+str(int(time.time()))+'; DELETE FROM sessions;')
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
 def settings(c): return json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
@@ -68,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
  def token(self):
   return next((x.strip()[8:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('session=')),'')
  def session(self,c):
-  return c.execute('SELECT player_id FROM login_sessions WHERE token=? AND expires>?',(self.token(),int(time.time()))).fetchone()
+  return c.execute('SELECT player_id FROM login_sessions WHERE token=? AND expires>? AND (player_id IS NULL OR EXISTS (SELECT 1 FROM players WHERE id=login_sessions.player_id AND active=1))',(self.token(),int(time.time()))).fetchone()
  def admin(self,c):
   session=self.session(c)
   return session is not None and session['player_id'] is None
@@ -99,7 +100,7 @@ class Handler(BaseHTTPRequestHandler):
      if username.lower()=='admin':
       valid=isinstance(password,str) and len(password)<=1024 and hmac.compare_digest(password.encode(),PASSWORD.encode())
      else:
-      account=c.execute('SELECT * FROM accounts WHERE username=?',(username,)).fetchone()
+      account=c.execute('SELECT a.* FROM accounts a JOIN players p ON p.id=a.player_id WHERE a.username=? AND p.active=1',(username,)).fetchone()
       valid=check_password(password,account['salt'] if account else '0'*32,account['password_hash'] if account else '0'*64)
       if account: pid=account['player_id']
      if not valid: return self.reply(403,{'error':'Incorrect username or password'})
@@ -110,9 +111,23 @@ class Handler(BaseHTTPRequestHandler):
     admin=self.admin(c); me=self.player_id(c)
     if not admin and me is None: return self.reply(403,{'error':'Login required'})
     if not admin and p not in ('/api/logout','/api/profile','/api/change-password'): return self.reply(403,{'error':'Admin login required'})
-    s=settings(c); c.execute('BEGIN IMMEDIATE')
+    c.execute('BEGIN IMMEDIATE')
+    admin=self.admin(c); me=self.player_id(c)
+    if not admin and me is None: return self.reply(403,{'error':'Login required'})
+    if not admin and p not in ('/api/logout','/api/profile','/api/change-password'): return self.reply(403,{'error':'Admin login required'})
+    s=settings(c)
     if p=='/api/logout':
      c.execute('DELETE FROM login_sessions WHERE token=?',(self.token(),)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':self.cookie('',0)})
+    elif p in ('/api/remove-player','/api/restore-player'):
+     pid=integer(d['id'],1,10**9)
+     old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')
+     if p=='/api/remove-player':
+      c.execute('UPDATE players SET active=0 WHERE id=?',(pid,))
+      c.execute('DELETE FROM login_sessions WHERE player_id=?',(pid,))
+     else:
+      require(not old['active'],'Player already active')
+      require(c.execute('SELECT COUNT(*) FROM players WHERE active=1').fetchone()[0]<4,'All four active player slots are filled')
+      c.execute('UPDATE players SET active=1 WHERE id=?',(pid,))
     elif p=='/api/account':
      pid=integer(d['id'],1,10**9); require(c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Unknown player')
      username=string(d['username'],64).lower(); require(re.fullmatch(r'[a-z0-9_.-]{3,64}',username) and username!='admin','Choose a username of 3–64 letters, digits, dots, underscores or hyphens (not admin)')
@@ -134,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
      if p in ('/api/edit-player','/api/profile'):
       require(p!='/api/profile' or me is not None,'Player login required')
       pid=me if p=='/api/profile' else integer(d['id'],1,10**9); old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')
-     else: require(c.execute('SELECT COUNT(*) FROM players').fetchone()[0]<4,'All four player slots are filled')
+     else: require(c.execute('SELECT COUNT(*) FROM players WHERE active=1').fetchone()[0]<4,'All four player slots are filled')
      info=tuple(old[k] for k in ('commander','art','card_url','artist')) if old and old['commander']==commander and old['art'] else commander_info(commander)
      if old: c.execute('UPDATE players SET name=?,deck=?,link=?,commander=?,art=?,card_url=?,artist=? WHERE id=?',(name,deck,link,*info,pid))
      else: c.execute('INSERT INTO players(name,deck,link,commander,art,card_url,artist) VALUES(?,?,?,?,?,?,?)',(name,deck,link,*info))
@@ -144,15 +159,15 @@ class Handler(BaseHTTPRequestHandler):
       require(string(r['id'],100) and r['id'] not in ids and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100)
      maxweek=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1; require(d['weeks']>=maxweek,'Cannot shorten league below recorded week'); c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(d),))
     elif p=='/api/game':
-     week=integer(d['week'],1,s['weeks']); rows=d['results']; require(2<=len(rows)<=8,'Choose 2–8 players'); ids=set(); rules={r['id']:r for r in s['scoring']}; results=[]
+     week=integer(d['week'],1,s['weeks']); rows=d['results']; require(2<=len(rows)<=4,'Choose 2–4 active players'); ids=set(); rules={r['id']:r for r in s['scoring']}; results=[]
      for r in rows:
-      pid=integer(r['player'],1,10**9); require(pid not in ids and c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Invalid or duplicate player'); ids.add(pid); awards=[]
+      pid=integer(r['player'],1,10**9); require(pid not in ids and c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Invalid or duplicate player'); ids.add(pid); awards=[]
       for rid,count in r['counts'].items():
        require(rid in rules,'Unknown score rule'); integer(count,0,100); rule=rules[rid]; awards.append({'name':rule['name'],'count':count,'points':rule['points'],'id':rid})
       results.append({'player':pid,'awards':awards,'total':sum(a['count']*a['points'] for a in awards)})
      require(sum(a['count'] for r in results for a in r['awards'] if a['id']=='win')<=1,'Only one winner per game'); c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,string(d['date'],20),string(d.get('notes',''),2000),json.dumps(results)))
     elif p=='/api/upgrade':
-     pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Unknown player'); old=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall(); allrows=[(r['week'],r['cost']) for r in old]+[(week,cost)]
+     pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player'); old=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall(); allrows=[(r['week'],r['cost']) for r in old]+[(week,cost)]
      for w in range(2,s['weeks']+1):
       require(sum(1 for x,y in allrows if x==w)<=s['cardLimit'],'Weekly card limit exceeded'); require(sum(y for x,y in allrows if (x<=w if s['rollover'] else x==w))<=s['budget']*100*(w-1 if s['rollover'] else 1),'Upgrade budget exceeded')
      c.execute('INSERT INTO upgrades(player,week,added,removed,cost) VALUES(?,?,?,?,?)',(pid,week,added,removed,cost))
