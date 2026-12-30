@@ -143,7 +143,18 @@ def art_options(name):
   art=card.get('image_uris',{}).get('art_crop') or face.get('image_uris',{}).get('art_crop','')
   if urlparse(art).scheme=='https' and urlparse(art).hostname=='cards.scryfall.io':
    options.append({'id':card['id'],'art':art,'set':card.get('set_name',''),'number':card.get('collector_number',''),'artist':card.get('artist') or face.get('artist',''),'name':card['name']})
- return options
+ from concurrent.futures import ThreadPoolExecutor
+ def materialize(option):
+  try:
+   option['art']=local_art(option['art'])
+   return option
+  except (ValueError,URLError,TimeoutError,OSError) as e:
+   print('Artwork download failed:',str(e),flush=True)
+   return None
+ with ThreadPoolExecutor(max_workers=4) as pool:
+  ready=[o for o in pool.map(materialize,options) if o is not None]
+ require(ready or not options,'The server could not download the commander artwork. Check the container logs and outbound internet connection.')
+ return ready
 def selected_art(name,printing):
  require(re.fullmatch(r'[0-9a-fA-F-]{36}',printing),'Invalid artwork selection')
  card=remote_json('https://api.scryfall.com/cards/'+printing)
@@ -180,6 +191,22 @@ def cached_art(url):
    try: tmp_path.replace(path)
    finally: tmp_path.unlink(missing_ok=True)
   return path
+def local_art(source):
+ if not source: return ''
+ if re.fullmatch(r'/art/[0-9a-f]{64}\.jpg',source):
+  require((ART_CACHE/Path(source).name).is_file(),'Cached artwork file is missing')
+  return source
+ path=cached_art(source)
+ return '/art/'+path.name
+def backfill_art(c,players):
+ for player in players:
+  source=player.get('art','')
+  if not source: continue
+  try: player['art']=local_art(source)
+  except (ValueError,URLError,TimeoutError,OSError) as e:
+   print('Artwork backfill failed for player',player['id'],str(e),flush=True)
+   player['art']=''
+   player['art_error']='Server could not download artwork'
 class Handler(BaseHTTPRequestHandler):
  def reply(self,status,data,headers={}):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
@@ -197,27 +224,36 @@ class Handler(BaseHTTPRequestHandler):
   return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
-  if p=='/api/art-image':
+  if p.startswith('/art/'):
+   if not re.fullmatch(r'/art/[0-9a-f]{64}\.jpg',p): return self.reply(404,{'error':'Not found'})
+   path=ART_CACHE/Path(p).name
+   if not path.is_file(): return self.reply(404,{'error':'Cached artwork not found'})
    try:
-    url=parse_qs(urlparse(self.path).query).get('url',[''])[0]
-    require(len(url)<=512 and valid_art_url(url),'Invalid artwork URL')
-    # Public access is limited to saved player artwork; authenticated users
-    # can preview other artwork on the fixed Scryfall CDN.
-    with closing(connect()) as c:
-     allowed=c.execute('SELECT 1 FROM players WHERE art=?',(url,)).fetchone()
-     if not allowed and not self.admin(c) and self.player_id(c) is None: return self.reply(403,{'error':'Login required'})
-    path=cached_art(url)
+    raw=path.read_bytes()
     etag='"'+path.stem+'"'
     if self.headers.get('If-None-Match')==etag:
      self.send_response(304); self.send_header('ETag',etag); self.end_headers(); return
-    raw=path.read_bytes()
-    self.send_response(200); self.send_header('Content-Type','image/jpeg'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','public, max-age=86400'); self.send_header('ETag',etag); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
-   except (ValueError,URLError,TimeoutError,OSError) as e: self.reply(502,{'error':'Artwork unavailable'})
+    self.send_response(200); self.send_header('Content-Type','image/jpeg'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','public, max-age=31536000, immutable'); self.send_header('ETag',etag); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
+   except OSError as e:
+    print('Cached artwork read failed:',str(e),flush=True)
+  elif p=='/api/art-image':
+   # Backward compatibility for old tabs: fetch and redirect to the local file.
+   try:
+    url=parse_qs(urlparse(self.path).query).get('url',[''])[0]
+    require(len(url)<=512 and valid_art_url(url),'Invalid artwork URL')
+    with closing(connect()) as c:
+     allowed=c.execute('SELECT 1 FROM players WHERE art=?',(url,)).fetchone()
+     if not allowed and not self.admin(c) and self.player_id(c) is None: return self.reply(403,{'error':'Login required'})
+    location=local_art(url)
+    self.send_response(302); self.send_header('Location',location); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length','0'); self.end_headers()
+   except (ValueError,URLError,TimeoutError,OSError) as e:
+    print('Artwork download failed:',str(e),flush=True); self.reply(502,{'error':'Artwork unavailable'})
   elif p=='/api/state':
    with closing(connect()) as c:
     admin=self.admin(c); pid=self.player_id(c)
     data={**state(c),'admin':admin,'me':pid}
     if admin: data['accounts']=[dict(r) for r in c.execute('SELECT player_id,username FROM accounts')]
+    backfill_art(c,data['players'])
     self.reply(200,data)
   elif p in ('/api/precons','/api/precon-detail','/api/commander-art'):
    with closing(connect()) as c:
@@ -300,6 +336,10 @@ class Handler(BaseHTTPRequestHandler):
      else: require(c.execute('SELECT COUNT(*) FROM players WHERE active=1').fetchone()[0]<4,'All four player slots are filled')
      printing=string(d.get('art_printing',''),64)
      info=selected_art(commander,printing) if printing else tuple(old[k] for k in ('commander','art','card_url','artist')) if old and old['commander']==commander and old['art'] else commander_info(commander)
+     if info[1]:
+      try: local_art(info[1])
+      except (ValueError,URLError,TimeoutError,OSError) as e:
+       print('Artwork save failed:',str(e),flush=True); raise ValueError('Server could not download artwork. Check container logs and retry.') from e
      if old: c.execute('UPDATE players SET name=?,deck=?,link=?,commander=?,art=?,card_url=?,artist=? WHERE id=?',(name,deck,link,*info,pid))
      else: c.execute('INSERT INTO players(name,deck,link,commander,art,card_url,artist) VALUES(?,?,?,?,?,?,?)',(name,deck,link,*info))
     elif p=='/api/settings':
