@@ -30,7 +30,7 @@ DISCORD_DIR.mkdir(exist_ok=True)
 def discord_config():
  cid=os.getenv('DISCORD_CLIENT_ID',''); secret=os.getenv('DISCORD_CLIENT_SECRET',''); redirect=os.getenv('DISCORD_REDIRECT_URI','')
  return (cid,secret,redirect) if cid and secret and redirect.startswith('https://') else None
-def digest(value): return hashlib.sha256(value.encode()).hexdigest()
+def discord_digest(value): return hashlib.sha256(value.encode()).hexdigest()
 def aliases_for(c,pid):
  row=c.execute('SELECT names FROM player_aliases WHERE player_id=?',(pid,)).fetchone()
  profile=c.execute('SELECT username,global_name FROM discord_profiles WHERE player_id=?',(pid,)).fetchone()
@@ -306,7 +306,7 @@ def discord_avatar(user):
   disc=str(user.get('discriminator','0'))
   idx=(int(uid)>>22)%6 if disc=='0' else int(disc)%5
   url='https://cdn.discordapp.com/embed/avatars/'+str(idx)+'.png'
- filename=digest(url)+'.png'; path=DISCORD_DIR/filename
+ filename=discord_digest(url)+'.png'; path=DISCORD_DIR/filename
  if not path.is_file():
   with build_opener(NoArtRedirect()).open(Request(url,headers={'User-Agent':'PreconLeague/1.5','Accept':'image/png'}),timeout=15) as response:
    raw=response.read(1024*1024+1)
@@ -330,9 +330,9 @@ class Handler(BaseHTTPRequestHandler):
    require(state and len(state)<=128 and code and len(code)<=2048,'Discord authorization cancelled or invalid')
    with closing(connect()) as c,c:
     c.execute('BEGIN IMMEDIATE')
-    pid=self.player_id(c); row=c.execute('SELECT * FROM discord_states WHERE state_hash=?',(digest(state),)).fetchone()
-    require(pid is not None and row and row['player_id']==pid and row['expires']>time.time() and hmac.compare_digest(row['session_hash'],digest(self.token())),'Discord authorization expired or session changed')
-    c.execute('DELETE FROM discord_states WHERE state_hash=?',(digest(state),))
+    pid=self.player_id(c); row=c.execute('SELECT * FROM discord_states WHERE state_hash=?',(discord_digest(state),)).fetchone()
+    require(pid is not None and row and row['player_id']==pid and row['expires']>time.time() and hmac.compare_digest(row['session_hash'],discord_digest(self.token())),'Discord authorization expired or session changed')
+    c.execute('DELETE FROM discord_states WHERE state_hash=?',(discord_digest(state),))
    cid,secret,redirect=config
    token=discord_json('https://discord.com/api/v10/oauth2/token',urlencode({'client_id':cid,'client_secret':secret,'grant_type':'authorization_code','code':code,'redirect_uri':redirect}).encode(),{'Content-Type':'application/x-www-form-urlencoded'})
    user=discord_json('https://discord.com/api/v10/users/@me',headers={'Authorization':'Bearer '+token['access_token']})
@@ -360,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
   session=self.session(c)
   return session['player_id'] if session is not None else None
  def cookie(self,token,age):
-  return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
+  return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Lax; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
   if p=='/auth/discord/callback': return self.discord_callback()
@@ -493,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
      config=discord_config(); require(config,'Discord integration is not configured')
      cid,secret,redirect=config; state=secrets.token_urlsafe(32)
      c.execute('DELETE FROM discord_states WHERE expires<? OR player_id=?',(int(time.time()),me))
-     c.execute('INSERT INTO discord_states VALUES (?,?,?,?)',(digest(state),me,digest(self.token()),int(time.time())+600))
+     c.execute('INSERT INTO discord_states VALUES (?,?,?,?)',(discord_digest(state),me,discord_digest(self.token()),int(time.time())+600))
      c.commit()
      return self.reply(200,{'url':'https://discord.com/oauth2/authorize?'+urlencode({'client_id':cid,'redirect_uri':redirect,'response_type':'code','scope':'identify','state':state,'prompt':'consent'})})
     elif p=='/api/discord/unlink':
@@ -581,4 +581,8 @@ class Handler(BaseHTTPRequestHandler):
     else: return self.reply(404,{'error':'Not found'})
     c.commit(); self.reply(200,{'ok':True})
   except (ValueError,KeyError,TypeError,sqlite3.IntegrityError) as e: self.reply(400,{'error':str(e)})
+  except Exception as e:
+   import traceback
+   traceback.print_exc()
+   self.reply(500,{'error':'Server error. Check PreconLeague container logs.'})
 if __name__=='__main__': ThreadingHTTPServer(('0.0.0.0',PORT),Handler).serve_forever()
