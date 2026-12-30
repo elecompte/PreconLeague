@@ -13,5 +13,19 @@ services:
     volumes:
       - league-data:/data
     restart: unless-stopped
+  league-discord:
+    build: .
+    command: ["python", "-u", "league_bot.py"]
+    depends_on:
+      - precon-league
+    environment:
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
+      DISCORD_GAME_CHANNEL_ID: ${DISCORD_GAME_CHANNEL_ID:-}
+      CONVOKE_API_KEY: ${CONVOKE_API_KEY:-}
+      CONVOKE_TABLE_PASSWORD: ${CONVOKE_TABLE_PASSWORD:-}
+    volumes:
+      - league-data:/data
+    restart: on-failure
 volumes:
   league-data:
