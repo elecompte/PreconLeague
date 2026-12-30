@@ -46,3 +46,7 @@ Artwork search downloads all returned previews to the persistent `/data/art-cach
 
 ## PodMetrics integration
 Set a shared random secret (at least 32 characters) as `LEAGUE_SYNC_TOKEN` in both applications. In PodMetrics also set `LEAGUE_URL` to the reachable server URL of this app. The integration is disabled when no token is configured. PodMetrics administrators explicitly map each participant to a league player and select a week before syncing. Convoke game IDs and stable manual game UUIDs deduplicate imports. Existing import scoring values and bonus awards are preserved on re-sync; participation and win counts update. The league game detail dialog allows administrators to record additional achievements and penalties. Removing the league marker from PodMetrics removes the corresponding imported league result and points. Ordinary PodMetrics deletions do not automatically delete league results. No external game notes or metadata are sent unless the administrator explicitly syncs a game.
+
+
+## League branding
+In Admin → League branding, upload the approved PNG logo and favicon. The two images are stored at `/data/branding/logo.png` and `/data/branding/icon.png` (relative to DB_PATH). The header, browser tab, and Apple home-screen icon use those local files. Uploads require administrator authentication and support PNG files up to 4 MiB and 2048 pixels per side. The existing data volume preserves branding through deployments. No new environment variables are required.

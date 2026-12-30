@@ -4,6 +4,7 @@ from urllib.parse import urlparse, urlencode, parse_qs, quote
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import URLError
 from pathlib import Path
+import struct
 from datetime import date, datetime
 from contextlib import closing
 DB=os.getenv('DB_PATH','/data/league.db'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); PORT=int(os.getenv('PORT','8080'))
@@ -22,9 +23,14 @@ with closing(connect()) as c, c:
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
 with closing(connect()) as c, c:
  c.execute("CREATE TABLE IF NOT EXISTS game_imports(source_key TEXT PRIMARY KEY, game_id INTEGER NOT NULL UNIQUE REFERENCES games(id) ON DELETE CASCADE, metadata TEXT NOT NULL)")
+BRAND_DIR=Path(DB).parent/'branding'
+BRAND_DIR.mkdir(exist_ok=True)
+BRAND_FILES={'logo':'logo.png','icon':'icon.png'}
+def branding():
+ return {kind:('/branding/'+filename+'?v='+str((BRAND_DIR/filename).stat().st_mtime_ns)) if (BRAND_DIR/filename).is_file() else '' for kind,filename in BRAND_FILES.items()}
 def settings(c): return json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
 def state(c):
- d={'settings':settings(c)}
+ d={'settings':settings(c),'branding':branding()}
  for table in ['players','games','upgrades']: d[table]=[dict(r) for r in c.execute('SELECT * FROM '+table+' ORDER BY id')]
  imports={r['game_id']:json.loads(r['metadata']) for r in c.execute('SELECT game_id,metadata FROM game_imports')}
  for g in d['games']:
@@ -280,6 +286,12 @@ class Handler(BaseHTTPRequestHandler):
   return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
+  if p in ('/favicon.ico','/branding/logo.png','/branding/icon.png'):
+   filename='logo.png' if p.endswith('/logo.png') else 'icon.png'
+   path=BRAND_DIR/filename
+   if not path.is_file(): return self.reply(404,{'error':'Branding image not configured'})
+   raw=path.read_bytes()
+   self.send_response(200); self.send_header('Content-Type','image/png'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','no-cache'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw); return
   if p=='/api/integration/roster':
    if not sync_authorized(self.headers): return self.reply(403,{'error':'Invalid integration token'})
    with closing(connect()) as c:
@@ -336,6 +348,23 @@ class Handler(BaseHTTPRequestHandler):
   else: self.reply(404,{'error':'Not found'})
  def do_POST(self):
   try:
+   path=urlparse(self.path).path
+   if path in ('/api/branding/logo','/api/branding/icon'):
+    with closing(connect()) as c:
+     if not self.admin(c): return self.reply(403,{'error':'Admin login required'})
+    require(self.headers.get('Content-Type','').split(';')[0]=='image/png','Choose a PNG image')
+    require(self.headers.get('Sec-Fetch-Site')!='cross-site','Cross-site upload not allowed')
+    n=int(self.headers.get('Content-Length',0)); require(45<=n<=4*1024*1024,'PNG must be smaller than 4 MiB')
+    raw=self.rfile.read(n)
+    require(len(raw)==n and raw.startswith(bytes.fromhex('89504e470d0a1a0a')) and raw[12:16]==b'IHDR','Invalid PNG image')
+    w,h=struct.unpack('>II',raw[16:24]); require(1<=w<=2048 and 1<=h<=2048,'Image dimensions must not exceed 2048 pixels')
+    require(raw[-12:]==bytes.fromhex('0000000049454e44ae426082'),'Incomplete PNG image')
+    kind=path.rsplit('/',1)[1]
+    with tempfile.NamedTemporaryFile(dir=BRAND_DIR,delete=False) as tmp:
+     tmp.write(raw); temporary=Path(tmp.name)
+    try: temporary.replace(BRAND_DIR/BRAND_FILES[kind])
+    finally: temporary.unlink(missing_ok=True)
+    return self.reply(200,{'ok':True,'branding':branding()})
    require(self.headers.get('Content-Type','').split(';')[0]=='application/json','JSON required'); n=int(self.headers.get('Content-Length',0)); require(0<n<=1000000,'Invalid request size'); d=json.loads(self.rfile.read(n)); p=urlparse(self.path).path
    with closing(connect()) as c, c:
     if p in ('/api/integration/game','/api/integration/unlink'):
