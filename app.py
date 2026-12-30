@@ -168,7 +168,7 @@ ART_CACHE.mkdir(exist_ok=True)
 ART_LIMIT=8*1024*1024
 ART_LOCKS=[threading.Lock() for _ in range(32)]
 ART_DOWNLOADS=threading.BoundedSemaphore(4)
-ART_PATH=re.compile(r'/art_crop/(?:front|back)/[0-9a-f]/[0-9a-f]/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.jpg')
+ART_PATH=re.compile(r'/art_crop/(?:front|back)/[0-9a-f]/[0-9a-f]/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg')
 def valid_art_url(url):
  u=urlparse(url)
  return u.scheme=='https' and u.netloc=='cards.scryfall.io' and bool(ART_PATH.fullmatch(u.path)) and not u.params and not u.fragment and (not u.query or bool(re.fullmatch(r'[0-9]{1,20}',u.query)))
@@ -185,7 +185,7 @@ def cached_art(url):
    with build_opener(NoArtRedirect()).open(req,timeout=15) as response:
     require(response.headers.get_content_type()=='image/jpeg','Invalid artwork response')
     data=response.read(ART_LIMIT+1)
-   require(0<len(data)<=ART_LIMIT and data.startswith(b'\\xff\\xd8\\xff'),'Invalid artwork image')
+   require(0<len(data)<=ART_LIMIT and data.startswith(b'\xff\xd8\xff'),'Invalid artwork image')
    with tempfile.NamedTemporaryFile(dir=ART_CACHE,delete=False) as tmp:
     tmp.write(data); tmp_path=Path(tmp.name)
    try: tmp_path.replace(path)
