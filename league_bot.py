@@ -34,8 +34,6 @@ def reserve_game(discord_id, requested_week, interaction_id):
         rows = c.execute("SELECT p.id,p.name,d.discord_id FROM players p LEFT JOIN discord_profiles d ON d.player_id=p.id WHERE p.active=1 ORDER BY p.id").fetchall()
         if str(discord_id) not in {r["discord_id"] for r in rows}:
             raise LeagueError("Only active league players with linked Discord accounts can start games. Link yours at https://league.lecompte.us/.")
-        if len(rows) != 4 or any(not re.fullmatch(r"[0-9]{15,22}", r["discord_id"] or "") for r in rows):
-            raise LeagueError("All four active league players must link their Discord profiles first.")
         settings = json.loads(c.execute("SELECT data FROM settings WHERE id=1").fetchone()[0])
         last_week = c.execute("SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)").fetchone()[0] or 1
         week = requested_week if requested_week is not None else last_week
@@ -46,7 +44,7 @@ def reserve_game(discord_id, requested_week, interaction_id):
         if c.execute("SELECT 1 FROM discord_game_launches WHERE interaction_id=? OR created>?", (str(interaction_id), now-COOLDOWN)).fetchone():
             raise LeagueError("A table was requested recently. Check the channel for its link before trying again in two minutes.")
         c.execute("INSERT INTO discord_game_launches (interaction_id,created) VALUES (?,?)", (str(interaction_id), now))
-        return week, [r["discord_id"] for r in rows]
+        return week, [r["discord_id"] for r in rows if re.fullmatch(r"[0-9]{15,22}", r["discord_id"] or "")]
 
 def create_table(week, key, password=""):
     payload = {"name": f"Precon League – Week {week}", "isPublic": False, "seatLimit": 4}
