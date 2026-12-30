@@ -1,0 +1,13 @@
+services:
+  precon-league:
+    build: .
+    ports:
+      - "${LEAGUE_PORT:-8080}:8080"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env or Dockhand}
+      SECURE_COOKIE: ${SECURE_COOKIE:-0}
+    volumes:
+      - league-data:/data
+    restart: unless-stopped
+volumes:
+  league-data:

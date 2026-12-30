@@ -1,0 +1,75 @@
+import os, sqlite3, json, secrets, hmac
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse
+from pathlib import Path
+from contextlib import closing
+DB=os.getenv('DB_PATH','/data/league.db'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); PORT=int(os.getenv('PORT','8080'))
+if not PASSWORD: raise SystemExit('Set ADMIN_PASSWORD before starting')
+Path(DB).parent.mkdir(parents=True,exist_ok=True)
+def connect():
+ c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
+DEFAULT={'name':'Commander Precon League','weeks':8,'budget':10,'cardLimit':5,'rollover':True,'rules':'Start with an unmodified Commander precon.\nWeek 1: no upgrades.\nStarting week 2, upgrades are allowed within the weekly limits.\nFollow normal Commander legality.\nNo new Game Changers or intentional two-card infinite combos.','scoring':[{'id':'play','name':'Participation','points':2},{'id':'win','name':'Win','points':3},{'id':'sport','name':'Sportsmanship','points':2}]}
+with closing(connect()) as c, c:
+ c.executescript('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, deck TEXT NOT NULL, link TEXT NOT NULL DEFAULT ""); CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, week INTEGER NOT NULL, date TEXT NOT NULL, notes TEXT NOT NULL, results TEXT NOT NULL); CREATE TABLE IF NOT EXISTS upgrades(id INTEGER PRIMARY KEY, player INTEGER REFERENCES players(id), week INTEGER NOT NULL, added TEXT NOT NULL, removed TEXT NOT NULL, cost INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY);')
+ c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
+def settings(c): return json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
+def state(c):
+ d={'settings':settings(c)}
+ for table in ['players','games','upgrades']: d[table]=[dict(r) for r in c.execute('SELECT * FROM '+table+' ORDER BY id')]
+ for g in d['games']: g['results']=json.loads(g['results'])
+ return d
+def require(v,msg):
+ if not v: raise ValueError(msg)
+def integer(v,lo,hi):
+ require(type(v) is int and lo<=v<=hi,'Invalid number'); return v
+def string(v,n=500):
+ require(isinstance(v,str) and len(v)<=n,'Invalid text'); return v.strip()
+class Handler(BaseHTTPRequestHandler):
+ def reply(self,status,data,headers={}):
+  raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
+ def token(self):
+  return next((x.strip()[8:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('session=')),'')
+ def admin(self,c): return bool(c.execute('SELECT 1 FROM sessions WHERE token=?',(self.token(),)).fetchone())
+ def do_GET(self):
+  p=urlparse(self.path).path
+  if p=='/api/state':
+   with closing(connect()) as c: self.reply(200,{**state(c),'admin':self.admin(c)})
+  elif p in ['/','/index.html']:
+   raw=Path(__file__).with_name('index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
+  else: self.reply(404,{'error':'Not found'})
+ def do_POST(self):
+  try:
+   require(self.headers.get('Content-Type','').split(';')[0]=='application/json','JSON required'); n=int(self.headers.get('Content-Length',0)); require(0<n<=1000000,'Invalid request size'); d=json.loads(self.rfile.read(n)); p=urlparse(self.path).path
+   with closing(connect()) as c, c:
+    if p=='/api/login':
+     if not hmac.compare_digest(str(d.get('password','')).encode(),PASSWORD.encode()): return self.reply(403,{'error':'Incorrect password'})
+     t=secrets.token_urlsafe(32); c.execute('INSERT INTO sessions VALUES(?)',(t,)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':f'session={t}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')})
+    if not self.admin(c): return self.reply(403,{'error':'Admin login required'})
+    s=settings(c); c.execute('BEGIN IMMEDIATE')
+    if p=='/api/logout': c.execute('DELETE FROM sessions WHERE token=?',(self.token(),)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':'session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict'})
+    elif p=='/api/player':
+     name=string(d['name'],100); deck=string(d['deck'],200); require(name and deck,'Name and deck required'); link=string(d.get('link',''),1000); require(not link or link.startswith(('https://','http://')),'Use an HTTP(S) deck link'); c.execute('INSERT INTO players(name,deck,link) VALUES(?,?,?)',(name,deck,link))
+    elif p=='/api/settings':
+     name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
+     for r in d['scoring']:
+      require(string(r['id'],100) and r['id'] not in ids and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100)
+     maxweek=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1; require(d['weeks']>=maxweek,'Cannot shorten league below recorded week'); c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(d),))
+    elif p=='/api/game':
+     week=integer(d['week'],1,s['weeks']); rows=d['results']; require(2<=len(rows)<=8,'Choose 2–8 players'); ids=set(); rules={r['id']:r for r in s['scoring']}; results=[]
+     for r in rows:
+      pid=integer(r['player'],1,10**9); require(pid not in ids and c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Invalid or duplicate player'); ids.add(pid); awards=[]
+      for rid,count in r['counts'].items():
+       require(rid in rules,'Unknown score rule'); integer(count,0,100); rule=rules[rid]; awards.append({'name':rule['name'],'count':count,'points':rule['points'],'id':rid})
+      results.append({'player':pid,'awards':awards,'total':sum(a['count']*a['points'] for a in awards)})
+     require(sum(a['count'] for r in results for a in r['awards'] if a['id']=='win')<=1,'Only one winner per game'); c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,string(d['date'],20),string(d.get('notes',''),2000),json.dumps(results)))
+    elif p=='/api/upgrade':
+     pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Unknown player'); old=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall(); allrows=[(r['week'],r['cost']) for r in old]+[(week,cost)]
+     for w in range(2,s['weeks']+1):
+      require(sum(1 for x,y in allrows if x==w)<=s['cardLimit'],'Weekly card limit exceeded'); require(sum(y for x,y in allrows if (x<=w if s['rollover'] else x==w))<=s['budget']*100*(w-1 if s['rollover'] else 1),'Upgrade budget exceeded')
+     c.execute('INSERT INTO upgrades(player,week,added,removed,cost) VALUES(?,?,?,?,?)',(pid,week,added,removed,cost))
+    elif p in ['/api/delete-game','/api/delete-upgrade']:
+     table='games' if p.endswith('game') else 'upgrades'; c.execute('DELETE FROM '+table+' WHERE id=?',(integer(d['id'],1,10**9),))
+    else: return self.reply(404,{'error':'Not found'})
+    c.commit(); self.reply(200,{'ok':True})
+  except (ValueError,KeyError,TypeError,sqlite3.IntegrityError) as e: self.reply(400,{'error':str(e)})
+if __name__=='__main__': ThreadingHTTPServer(('0.0.0.0',PORT),Handler).serve_forever()
