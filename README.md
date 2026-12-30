@@ -19,3 +19,7 @@ SQLite is stored in the `league-data` named volume. Back up the volume while the
 
 ## Dockhand Git deployment
 Use repository `https://github.com/elecompte/PreconLeague.git`, branch `main`, Compose path `compose.yaml`. Set `ADMIN_PASSWORD`, optionally `LEAGUE_PORT` (default 8080) and `SECURE_COOKIE` (1 for HTTPS). Deploy as a Compose stack, not Swarm. Keep the named data volume across redeployments.
+
+
+## Player accounts
+Sign in with username `admin` and the existing `ADMIN_PASSWORD`. On Players, register each player, then expand **Create login for ...** under Player logins. Set a unique username and a temporary password of at least 12 characters. Share credentials privately. Players sign in and use My Profile to edit their display name, starting precon, commander, HTTPS Archidekt/Moxfield deck URL and password. Only admins can record games, upgrades, change rules or manage accounts. Public standings remain readable without login. Account passwords use salted scrypt hashes; sessions expire after seven days. Existing player IDs and results survive automatic schema migration; old admin sessions are invalidated. For internet-facing use, configure HTTPS and SECURE_COOKIE=1. Login throttling uses the immediate client IP (shared behind a proxy).

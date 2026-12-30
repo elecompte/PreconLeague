@@ -1,4 +1,4 @@
-import os, sqlite3, json, secrets, hmac
+import os, sqlite3, json, secrets, hmac, hashlib, time, re, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urlencode
 from urllib.request import Request, urlopen
@@ -16,6 +16,7 @@ with closing(connect()) as c, c:
  columns={r['name'] for r in c.execute('PRAGMA table_info(players)')}
  for column in ('commander','art','card_url','artist'):
   if column not in columns: c.execute("ALTER TABLE players ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''")
+ c.executescript('CREATE TABLE IF NOT EXISTS accounts(player_id INTEGER PRIMARY KEY REFERENCES players(id), username TEXT NOT NULL UNIQUE COLLATE NOCASE, salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS login_sessions(token TEXT PRIMARY KEY, player_id INTEGER REFERENCES players(id), expires INTEGER NOT NULL); DELETE FROM login_sessions WHERE expires < '+str(int(time.time()))+'; DELETE FROM sessions;')
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
 def settings(c): return json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
 def state(c):
@@ -29,6 +30,28 @@ def integer(v,lo,hi):
  require(type(v) is int and lo<=v<=hi,'Invalid number'); return v
 def string(v,n=500):
  require(isinstance(v,str) and len(v)<=n,'Invalid text'); return v.strip()
+def password_digest(password,salt):
+ return hashlib.scrypt(password.encode(),salt=bytes.fromhex(salt),n=32768,r=8,p=1,maxmem=64*1024*1024).hex()
+def new_password(password):
+ require(isinstance(password,str) and 12<=len(password)<=128,'Use a password of 12–128 characters')
+ salt=secrets.token_hex(16)
+ return salt,password_digest(password,salt)
+def check_password(password,salt,digest):
+ return isinstance(password,str) and len(password)<=128 and hmac.compare_digest(password_digest(password,salt),digest)
+LOGIN_LIMIT=threading.Lock()
+LOGIN_ATTEMPTS={}
+def allow_login(ip):
+ now=time.monotonic()
+ with LOGIN_LIMIT:
+  if len(LOGIN_ATTEMPTS)>1000:
+   for key in list(LOGIN_ATTEMPTS):
+    if now-LOGIN_ATTEMPTS[key][0]>60: LOGIN_ATTEMPTS.pop(key,None)
+  if len(LOGIN_ATTEMPTS)>=10000 and ip not in LOGIN_ATTEMPTS: return False
+  start,count=LOGIN_ATTEMPTS.get(ip,(now,0))
+  if now-start>60: start,count=now,0
+  if count>=10: return False
+  LOGIN_ATTEMPTS[ip]=(start,count+1)
+  return True
 def commander_info(name):
  if not name: return ('','','','')
  try:
@@ -44,11 +67,24 @@ class Handler(BaseHTTPRequestHandler):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
  def token(self):
   return next((x.strip()[8:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('session=')),'')
- def admin(self,c): return bool(c.execute('SELECT 1 FROM sessions WHERE token=?',(self.token(),)).fetchone())
+ def session(self,c):
+  return c.execute('SELECT player_id FROM login_sessions WHERE token=? AND expires>?',(self.token(),int(time.time()))).fetchone()
+ def admin(self,c):
+  session=self.session(c)
+  return session is not None and session['player_id'] is None
+ def player_id(self,c):
+  session=self.session(c)
+  return session['player_id'] if session is not None else None
+ def cookie(self,token,age):
+  return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
   if p=='/api/state':
-   with closing(connect()) as c: self.reply(200,{**state(c),'admin':self.admin(c)})
+   with closing(connect()) as c:
+    admin=self.admin(c); pid=self.player_id(c)
+    data={**state(c),'admin':admin,'me':pid}
+    if admin: data['accounts']=[dict(r) for r in c.execute('SELECT player_id,username FROM accounts')]
+    self.reply(200,data)
   elif p in ['/','/index.html']:
    raw=Path(__file__).with_name('index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
   else: self.reply(404,{'error':'Not found'})
@@ -57,17 +93,47 @@ class Handler(BaseHTTPRequestHandler):
    require(self.headers.get('Content-Type','').split(';')[0]=='application/json','JSON required'); n=int(self.headers.get('Content-Length',0)); require(0<n<=1000000,'Invalid request size'); d=json.loads(self.rfile.read(n)); p=urlparse(self.path).path
    with closing(connect()) as c, c:
     if p=='/api/login':
-     if not hmac.compare_digest(str(d.get('password','')).encode(),PASSWORD.encode()): return self.reply(403,{'error':'Incorrect password'})
-     t=secrets.token_urlsafe(32); c.execute('INSERT INTO sessions VALUES(?)',(t,)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':f'session={t}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')})
-    if not self.admin(c): return self.reply(403,{'error':'Admin login required'})
+     if not allow_login(self.client_address[0]): return self.reply(429,{'error':'Too many login attempts. Try again in a minute.'})
+     password=d.get('password',''); username=string(d.get('username','admin'),64)
+     pid=None
+     if username.lower()=='admin':
+      valid=isinstance(password,str) and len(password)<=1024 and hmac.compare_digest(password.encode(),PASSWORD.encode())
+     else:
+      account=c.execute('SELECT * FROM accounts WHERE username=?',(username,)).fetchone()
+      valid=check_password(password,account['salt'] if account else '0'*32,account['password_hash'] if account else '0'*64)
+      if account: pid=account['player_id']
+     if not valid: return self.reply(403,{'error':'Incorrect username or password'})
+     t=secrets.token_urlsafe(32); age=7*86400
+     c.execute('DELETE FROM login_sessions WHERE token=? OR expires<?',(self.token(),int(time.time())))
+     c.execute('INSERT INTO login_sessions VALUES(?,?,?)',(t,pid,int(time.time())+age)); c.commit()
+     return self.reply(200,{'ok':True},{'Set-Cookie':self.cookie(t,age)})
+    admin=self.admin(c); me=self.player_id(c)
+    if not admin and me is None: return self.reply(403,{'error':'Login required'})
+    if not admin and p not in ('/api/logout','/api/profile','/api/change-password'): return self.reply(403,{'error':'Admin login required'})
     s=settings(c); c.execute('BEGIN IMMEDIATE')
-    if p=='/api/logout': c.execute('DELETE FROM sessions WHERE token=?',(self.token(),)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':'session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict'})
-    elif p in ('/api/player','/api/edit-player'):
-     name=string(d['name'],100); deck=string(d['deck'],200); require(name and deck,'Name and deck required'); link=string(d.get('link',''),1000); require(not link or link.startswith(('https://','http://')),'Use an HTTP(S) deck link')
+    if p=='/api/logout':
+     c.execute('DELETE FROM login_sessions WHERE token=?',(self.token(),)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':self.cookie('',0)})
+    elif p=='/api/account':
+     pid=integer(d['id'],1,10**9); require(c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Unknown player')
+     username=string(d['username'],64).lower(); require(re.fullmatch(r'[a-z0-9_.-]{3,64}',username) and username!='admin','Choose a username of 3–64 letters, digits, dots, underscores or hyphens (not admin)')
+     salt,digest=new_password(d['password'])
+     c.execute('INSERT INTO accounts VALUES(?,?,?,?) ON CONFLICT(player_id) DO UPDATE SET username=excluded.username,salt=excluded.salt,password_hash=excluded.password_hash',(pid,username,salt,digest))
+     c.execute('DELETE FROM login_sessions WHERE player_id=?',(pid,))
+    elif p=='/api/change-password':
+     require(me is not None,'Player login required'); account=c.execute('SELECT * FROM accounts WHERE player_id=?',(me,)).fetchone()
+     require(account and check_password(d.get('current',''),account['salt'],account['password_hash']),'Incorrect current password')
+     salt,digest=new_password(d['password']); c.execute('UPDATE accounts SET salt=?,password_hash=? WHERE player_id=?',(salt,digest,me))
+     c.execute('DELETE FROM login_sessions WHERE player_id=? AND token<>?',(me,self.token()))
+    elif p in ('/api/player','/api/edit-player','/api/profile'):
+     name=string(d['name'],100); deck=string(d['deck'],200); require(name and deck,'Name and deck required'); link=string(d.get('link',''),1000)
+     if link:
+      u=urlparse(link)
+      require(u.scheme=='https' and u.hostname in ('archidekt.com','www.archidekt.com','moxfield.com','www.moxfield.com') and not u.username and not u.password and u.path.startswith('/decks/') and len(u.path.strip('/').split('/'))>=2,'Use an HTTPS Archidekt or Moxfield deck URL')
      commander=string(d.get('commander',''),200)
      old=None
-     if p=='/api/edit-player':
-      pid=integer(d['id'],1,10**9); old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')
+     if p in ('/api/edit-player','/api/profile'):
+      require(p!='/api/profile' or me is not None,'Player login required')
+      pid=me if p=='/api/profile' else integer(d['id'],1,10**9); old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')
      else: require(c.execute('SELECT COUNT(*) FROM players').fetchone()[0]<4,'All four player slots are filled')
      info=tuple(old[k] for k in ('commander','art','card_url','artist')) if old and old['commander']==commander and old['art'] else commander_info(commander)
      if old: c.execute('UPDATE players SET name=?,deck=?,link=?,commander=?,art=?,card_url=?,artist=? WHERE id=?',(name,deck,link,*info,pid))
