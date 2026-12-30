@@ -1,7 +1,7 @@
 import os, sqlite3, json, secrets, hmac, hashlib, time, re, threading, tempfile, zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urlencode, parse_qs, quote
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import URLError
 from pathlib import Path
 from contextlib import closing
@@ -152,6 +152,34 @@ def selected_art(name,printing):
  art=card.get('image_uris',{}).get('art_crop') or face.get('image_uris',{}).get('art_crop','')
  require(urlparse(art).scheme=='https' and urlparse(art).hostname=='cards.scryfall.io','No artwork available for this printing')
  return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
+ART_CACHE=Path(DB).parent/'art-cache'
+ART_CACHE.mkdir(exist_ok=True)
+ART_LIMIT=8*1024*1024
+ART_LOCKS=[threading.Lock() for _ in range(32)]
+ART_DOWNLOADS=threading.BoundedSemaphore(4)
+ART_PATH=re.compile(r'/art_crop/(?:front|back)/[0-9a-f]/[0-9a-f]/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.jpg')
+def valid_art_url(url):
+ u=urlparse(url)
+ return u.scheme=='https' and u.netloc=='cards.scryfall.io' and bool(ART_PATH.fullmatch(u.path)) and not u.params and not u.fragment and (not u.query or bool(re.fullmatch(r'[0-9]{1,20}',u.query)))
+class NoArtRedirect(HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs): return None
+def cached_art(url):
+ require(valid_art_url(url),'Invalid artwork URL')
+ key=hashlib.sha256(url.encode()).hexdigest()
+ path=ART_CACHE/(key+'.jpg')
+ with ART_LOCKS[int(key[:2],16)%len(ART_LOCKS)]:
+  if path.is_file(): return path
+  with ART_DOWNLOADS:
+   req=Request(url,headers={'User-Agent':'PreconLeague/1.4 (league dashboard)','Accept':'image/jpeg'})
+   with build_opener(NoArtRedirect()).open(req,timeout=15) as response:
+    require(response.headers.get_content_type()=='image/jpeg','Invalid artwork response')
+    data=response.read(ART_LIMIT+1)
+   require(0<len(data)<=ART_LIMIT and data.startswith(b'\\xff\\xd8\\xff'),'Invalid artwork image')
+   with tempfile.NamedTemporaryFile(dir=ART_CACHE,delete=False) as tmp:
+    tmp.write(data); tmp_path=Path(tmp.name)
+   try: tmp_path.replace(path)
+   finally: tmp_path.unlink(missing_ok=True)
+  return path
 class Handler(BaseHTTPRequestHandler):
  def reply(self,status,data,headers={}):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
@@ -169,7 +197,23 @@ class Handler(BaseHTTPRequestHandler):
   return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
-  if p=='/api/state':
+  if p=='/api/art-image':
+   try:
+    url=parse_qs(urlparse(self.path).query).get('url',[''])[0]
+    require(len(url)<=512 and valid_art_url(url),'Invalid artwork URL')
+    # Public access is limited to saved player artwork; authenticated users
+    # can preview other artwork on the fixed Scryfall CDN.
+    with closing(connect()) as c:
+     allowed=c.execute('SELECT 1 FROM players WHERE art=?',(url,)).fetchone()
+     if not allowed and not self.admin(c) and self.player_id(c) is None: return self.reply(403,{'error':'Login required'})
+    path=cached_art(url)
+    etag='"'+path.stem+'"'
+    if self.headers.get('If-None-Match')==etag:
+     self.send_response(304); self.send_header('ETag',etag); self.end_headers(); return
+    raw=path.read_bytes()
+    self.send_response(200); self.send_header('Content-Type','image/jpeg'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Cache-Control','public, max-age=86400'); self.send_header('ETag',etag); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
+   except (ValueError,URLError,TimeoutError,OSError) as e: self.reply(502,{'error':'Artwork unavailable'})
+  elif p=='/api/state':
    with closing(connect()) as c:
     admin=self.admin(c); pid=self.player_id(c)
     data={**state(c),'admin':admin,'me':pid}

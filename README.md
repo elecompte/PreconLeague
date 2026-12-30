@@ -34,3 +34,7 @@ Player and admin profile forms offer a searchable MTGJSON Commander precon catal
 
 
 The precon picker now searches both deck names and the original commander names indexed from MTGJSON AllDeckFiles.zip. The enriched index is stored in the persistent data volume and refreshed daily. First search may take longer while the archive is downloaded; unavailable commander metadata is explicitly indicated and manual entry remains available. Commander search includes the catalog's commander field, not every possible alternate commander in the 99.
+
+
+## Server-side artwork caching
+All artwork images (standings, existing profile previews and artwork picker) are delivered via the same-origin `/api/art-image` endpoint. JPEG art crops are downloaded only from the fixed Scryfall CDN and cached persistently in `art-cache/` beside the SQLite database (normally `/data/art-cache`). Existing saved image URLs are reused without migration. Public visitors can request saved player artwork; other artwork previews require a login. The browser never needs to connect to Scryfall to display these images, although external card links still open Scryfall. The Docker host must have outbound access to api.scryfall.com and cards.scryfall.io. Cached images continue to work during CDN outages; uncached images require the CDN. Clear the art-cache directory if disk space becomes an issue; images are downloaded again as needed.
