@@ -6,6 +6,9 @@ services:
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env or Dockhand}
       LEAGUE_SYNC_TOKEN: ${LEAGUE_SYNC_TOKEN:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      DISCORD_REDIRECT_URI: ${DISCORD_REDIRECT_URI:-}
       SECURE_COOKIE: ${SECURE_COOKIE:-0}
     volumes:
       - league-data:/data

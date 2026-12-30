@@ -23,6 +23,29 @@ with closing(connect()) as c, c:
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
 with closing(connect()) as c, c:
  c.execute("CREATE TABLE IF NOT EXISTS game_imports(source_key TEXT PRIMARY KEY, game_id INTEGER NOT NULL UNIQUE REFERENCES games(id) ON DELETE CASCADE, metadata TEXT NOT NULL)")
+with closing(connect()) as c, c:
+ c.executescript("CREATE TABLE IF NOT EXISTS discord_profiles(player_id INTEGER PRIMARY KEY REFERENCES players(id), discord_id TEXT UNIQUE NOT NULL, username TEXT NOT NULL, global_name TEXT NOT NULL, avatar TEXT NOT NULL); CREATE TABLE IF NOT EXISTS player_aliases(player_id INTEGER PRIMARY KEY REFERENCES players(id), names TEXT NOT NULL); CREATE TABLE IF NOT EXISTS discord_states(state_hash TEXT PRIMARY KEY, player_id INTEGER NOT NULL REFERENCES players(id), session_hash TEXT NOT NULL, expires INTEGER NOT NULL)")
+DISCORD_DIR=Path(DB).parent/'discord-avatars'
+DISCORD_DIR.mkdir(exist_ok=True)
+def discord_config():
+ cid=os.getenv('DISCORD_CLIENT_ID',''); secret=os.getenv('DISCORD_CLIENT_SECRET',''); redirect=os.getenv('DISCORD_REDIRECT_URI','')
+ return (cid,secret,redirect) if cid and secret and redirect.startswith('https://') else None
+def digest(value): return hashlib.sha256(value.encode()).hexdigest()
+def aliases_for(c,pid):
+ row=c.execute('SELECT names FROM player_aliases WHERE player_id=?',(pid,)).fetchone()
+ profile=c.execute('SELECT username,global_name FROM discord_profiles WHERE player_id=?',(pid,)).fetchone()
+ return list(dict.fromkeys([*(json.loads(row[0]) if row else []),*([x for x in profile if x] if profile else [])]))
+def attach_discord(c,players,admin=False,me=None,integration=False):
+ for p in players:
+  row=c.execute('SELECT username,global_name,avatar FROM discord_profiles WHERE player_id=?',(p['id'],)).fetchone()
+  p['avatar']=row['avatar'] if row else ''
+  if integration: p['aliases']=aliases_for(c,p['id'])
+  elif admin or me==p['id']:
+   p['discord']={'username':row['username'],'global_name':row['global_name']} if row else None
+   manual=c.execute('SELECT names FROM player_aliases WHERE player_id=?',(p['id'],)).fetchone()
+   p['aliases']=json.loads(manual[0]) if manual else []
+   p['match_names']=aliases_for(c,p['id'])
+ return players
 BRAND_DIR=Path(DB).parent/'branding'
 BRAND_DIR.mkdir(exist_ok=True)
 BRAND_FILES={'logo':'logo.png','icon':'icon.png'}
@@ -269,7 +292,61 @@ def sync_game(c,d):
   gid=c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,stamp[:10],notes,json.dumps(results))).lastrowid
   c.execute('INSERT INTO game_imports VALUES(?,?,?)',(key,gid,json.dumps(meta)))
  return {'ok':True,'game_id':gid,'updated':bool(existing)}
+def discord_json(url,data=None,headers=None):
+ req=Request(url,data=data,headers={'User-Agent':'PreconLeague/1.5','Accept':'application/json',**(headers or {})})
+ with build_opener(NoArtRedirect()).open(req,timeout=15) as response:
+  return json.loads(response.read(1024*1024))
+def discord_avatar(user):
+ uid=str(user['id']); avatar=user.get('avatar') or ''
+ require(re.fullmatch(r'[0-9]{15,22}',uid),'Invalid Discord identity')
+ if avatar:
+  require(re.fullmatch(r'(?:a_)?[0-9a-f]{32}',avatar),'Invalid Discord avatar')
+  url='https://cdn.discordapp.com/avatars/'+uid+'/'+avatar+'.png?size=128'
+ else:
+  disc=str(user.get('discriminator','0'))
+  idx=(int(uid)>>22)%6 if disc=='0' else int(disc)%5
+  url='https://cdn.discordapp.com/embed/avatars/'+str(idx)+'.png'
+ filename=digest(url)+'.png'; path=DISCORD_DIR/filename
+ if not path.is_file():
+  with build_opener(NoArtRedirect()).open(Request(url,headers={'User-Agent':'PreconLeague/1.5','Accept':'image/png'}),timeout=15) as response:
+   raw=response.read(1024*1024+1)
+  require(len(raw)<=1024*1024 and raw.startswith(bytes.fromhex('89504e470d0a1a0a')),'Invalid Discord avatar image')
+  with tempfile.NamedTemporaryFile(dir=DISCORD_DIR,delete=False) as tmp:
+   tmp.write(raw); temporary=Path(tmp.name)
+  try: temporary.replace(path)
+  finally: temporary.unlink(missing_ok=True)
+ return '/discord-avatar/'+filename
 class Handler(BaseHTTPRequestHandler):
+ def redirect(self,location):
+  self.send_response(303); self.send_header('Location',location); self.send_header('Cache-Control','no-store'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('Content-Length','0'); self.end_headers()
+ def log_message(self,format,*args):
+  # OAuth callback query strings contain short-lived authorization codes.
+  if self.path.startswith('/auth/discord/callback'): return
+  super().log_message(format,*args)
+ def discord_callback(self):
+  try:
+   config=discord_config(); require(config,'Discord linking is not configured')
+   q=parse_qs(urlparse(self.path).query); state=q.get('state',[''])[0]; code=q.get('code',[''])[0]
+   require(state and len(state)<=128 and code and len(code)<=2048,'Discord authorization cancelled or invalid')
+   with closing(connect()) as c,c:
+    c.execute('BEGIN IMMEDIATE')
+    pid=self.player_id(c); row=c.execute('SELECT * FROM discord_states WHERE state_hash=?',(digest(state),)).fetchone()
+    require(pid is not None and row and row['player_id']==pid and row['expires']>time.time() and hmac.compare_digest(row['session_hash'],digest(self.token())),'Discord authorization expired or session changed')
+    c.execute('DELETE FROM discord_states WHERE state_hash=?',(digest(state),))
+   cid,secret,redirect=config
+   token=discord_json('https://discord.com/api/v10/oauth2/token',urlencode({'client_id':cid,'client_secret':secret,'grant_type':'authorization_code','code':code,'redirect_uri':redirect}).encode(),{'Content-Type':'application/x-www-form-urlencoded'})
+   user=discord_json('https://discord.com/api/v10/users/@me',headers={'Authorization':'Bearer '+token['access_token']})
+   uid=string(user['id'],32); username=string(user['username'],100); global_name=string(user.get('global_name') or '',100)
+   avatar=discord_avatar(user)
+   with closing(connect()) as c,c:
+    c.execute('BEGIN IMMEDIATE')
+    require(self.player_id(c)==pid,'League session changed')
+    require(not c.execute('SELECT 1 FROM discord_profiles WHERE discord_id=? AND player_id<>?',(uid,pid)).fetchone(),'Discord account already linked to another player')
+    c.execute('INSERT INTO discord_profiles VALUES (?,?,?,?,?) ON CONFLICT(player_id) DO UPDATE SET discord_id=excluded.discord_id,username=excluded.username,global_name=excluded.global_name,avatar=excluded.avatar',(pid,uid,username,global_name,avatar))
+   return self.redirect('/?discord=linked')
+  except (ValueError,KeyError,TypeError,URLError,OSError,sqlite3.Error):
+   print('Discord linking failed; verify OAuth configuration, session and CDN access',flush=True)
+   return self.redirect('/?discord=failed')
  def reply(self,status,data,headers={}):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
  def token(self):
@@ -286,6 +363,13 @@ class Handler(BaseHTTPRequestHandler):
   return f'session={token}; Max-Age={age}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else '')
  def do_GET(self):
   p=urlparse(self.path).path
+  if p=='/auth/discord/callback': return self.discord_callback()
+  if re.fullmatch(r'/discord-avatar/[0-9a-f]{64}\.png',p):
+   path=DISCORD_DIR/Path(p).name
+   with closing(connect()) as c:
+    allowed=c.execute('SELECT 1 FROM discord_profiles WHERE avatar=?',(p,)).fetchone()
+   if not allowed or not path.is_file(): return self.reply(404,{'error':'Avatar not found'})
+   raw=path.read_bytes(); self.send_response(200); self.send_header('Content-Type','image/png'); self.send_header('Cache-Control','no-cache'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw); return
   if p in ('/favicon.ico','/branding/logo.png','/branding/icon.png'):
    filename='logo.png' if p.endswith('/logo.png') else 'icon.png'
    path=BRAND_DIR/filename
@@ -296,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
    if not sync_authorized(self.headers): return self.reply(403,{'error':'Invalid integration token'})
    with closing(connect()) as c:
     week=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1
-    return self.reply(200,{'players':[dict(r) for r in c.execute('SELECT id,name,commander FROM players WHERE active=1 ORDER BY name')],'weeks':settings(c)['weeks'],'week':week})
+    return self.reply(200,{'players':attach_discord(c,[dict(r) for r in c.execute('SELECT id,name,commander FROM players WHERE active=1 ORDER BY name')],integration=True),'weeks':settings(c)['weeks'],'week':week})
   if p.startswith('/art/'):
    if not re.fullmatch(r'/art/[0-9a-f]{64}\.jpg',p): return self.reply(404,{'error':'Not found'})
    path=ART_CACHE/Path(p).name
@@ -326,6 +410,8 @@ class Handler(BaseHTTPRequestHandler):
     admin=self.admin(c); pid=self.player_id(c)
     data={**state(c),'admin':admin,'me':pid}
     if admin: data['accounts']=[dict(r) for r in c.execute('SELECT player_id,username FROM accounts')]
+    data['discord_enabled']=bool(discord_config())
+    attach_discord(c,data['players'],admin,pid)
     backfill_art(c,data['players'])
     self.reply(200,data)
   elif p in ('/api/precons','/api/precon-detail','/api/commander-art'):
@@ -394,14 +480,34 @@ class Handler(BaseHTTPRequestHandler):
      return self.reply(200,{'ok':True},{'Set-Cookie':self.cookie(t,age)})
     admin=self.admin(c); me=self.player_id(c)
     if not admin and me is None: return self.reply(403,{'error':'Login required'})
-    if not admin and p not in ('/api/logout','/api/profile','/api/change-password'): return self.reply(403,{'error':'Admin login required'})
+    if not admin and p not in ('/api/logout','/api/profile','/api/change-password','/api/aliases','/api/discord/start','/api/discord/unlink'): return self.reply(403,{'error':'Admin login required'})
     c.execute('BEGIN IMMEDIATE')
     admin=self.admin(c); me=self.player_id(c)
     if not admin and me is None: return self.reply(403,{'error':'Login required'})
-    if not admin and p not in ('/api/logout','/api/profile','/api/change-password'): return self.reply(403,{'error':'Admin login required'})
+    if not admin and p not in ('/api/logout','/api/profile','/api/change-password','/api/aliases','/api/discord/start','/api/discord/unlink'): return self.reply(403,{'error':'Admin login required'})
     s=settings(c)
     if p=='/api/logout':
      c.execute('DELETE FROM login_sessions WHERE token=?',(self.token(),)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':self.cookie('',0)})
+    elif p=='/api/discord/start':
+     require(me is not None,'Sign in as a league player to link Discord')
+     config=discord_config(); require(config,'Discord integration is not configured')
+     cid,secret,redirect=config; state=secrets.token_urlsafe(32)
+     c.execute('DELETE FROM discord_states WHERE expires<? OR player_id=?',(int(time.time()),me))
+     c.execute('INSERT INTO discord_states VALUES (?,?,?,?)',(digest(state),me,digest(self.token()),int(time.time())+600))
+     c.commit()
+     return self.reply(200,{'url':'https://discord.com/oauth2/authorize?'+urlencode({'client_id':cid,'redirect_uri':redirect,'response_type':'code','scope':'identify','state':state,'prompt':'consent'})})
+    elif p=='/api/discord/unlink':
+     pid=integer(d['id'],1,10**9) if admin else me
+     require(pid is not None,'Player login required')
+     c.execute('DELETE FROM discord_profiles WHERE player_id=?',(pid,))
+     c.execute('DELETE FROM discord_states WHERE player_id=?',(pid,))
+    elif p=='/api/aliases':
+     pid=integer(d['id'],1,10**9) if admin else me
+     require(c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Unknown player')
+     raw=string(d.get('names',''),2000)
+     names=list(dict.fromkeys(x.strip() for x in raw.splitlines() if x.strip()))
+     require(len(names)<=20 and all(len(x)<=100 for x in names),'Use up to 20 alternate names, 100 characters each')
+     c.execute('INSERT INTO player_aliases VALUES (?,?) ON CONFLICT(player_id) DO UPDATE SET names=excluded.names',(pid,json.dumps(names)))
     elif p in ('/api/remove-player','/api/restore-player'):
      pid=integer(d['id'],1,10**9)
      old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')

@@ -50,3 +50,7 @@ Set a shared random secret (at least 32 characters) as `LEAGUE_SYNC_TOKEN` in bo
 
 ## League branding
 In Admin → League branding, upload the approved PNG logo and favicon. The two images are stored at `/data/branding/logo.png` and `/data/branding/icon.png` (relative to DB_PATH). The header, browser tab, and Apple home-screen icon use those local files. Uploads require administrator authentication and support PNG files up to 4 MiB and 2048 pixels per side. The existing data volume preserves branding through deployments. No new environment variables are required.
+
+
+## Discord profile linking
+Create a Discord application at https://discord.com/developers/applications and register the exact HTTPS redirect URL `https://YOUR-LEAGUE-HOST/auth/discord/callback` in OAuth2. Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, DISCORD_REDIRECT_URI in Dockhand. Use HTTPS and SECURE_COOKIE=1. Players sign in normally then link Discord under My Profile. Only identify scope is requested. No bot, email, messages or server permissions are needed. Tokens are not persisted; reconnect to refresh the name/avatar. Discord avatars are cached on the server in the existing volume. Linked avatars are public on the league dashboard; imported usernames and alternate names are visible only to the player, admins and the authenticated PodMetrics roster integration. Manual aliases work without Discord configuration. Disconnecting removes the imported matching names and avatar reference, retaining manual aliases. Discord is not a login replacement.
