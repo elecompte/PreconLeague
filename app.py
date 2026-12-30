@@ -1,6 +1,8 @@
 import os, sqlite3, json, secrets, hmac
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
+from urllib.request import Request, urlopen
+from urllib.error import URLError
 from pathlib import Path
 from contextlib import closing
 DB=os.getenv('DB_PATH','/data/league.db'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); PORT=int(os.getenv('PORT','8080'))
@@ -11,6 +13,9 @@ def connect():
 DEFAULT={'name':'Commander Precon League','weeks':8,'budget':10,'cardLimit':5,'rollover':True,'rules':'Start with an unmodified Commander precon.\nWeek 1: no upgrades.\nStarting week 2, upgrades are allowed within the weekly limits.\nFollow normal Commander legality.\nNo new Game Changers or intentional two-card infinite combos.','scoring':[{'id':'play','name':'Participation','points':2},{'id':'win','name':'Win','points':3},{'id':'sport','name':'Sportsmanship','points':2}]}
 with closing(connect()) as c, c:
  c.executescript('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, deck TEXT NOT NULL, link TEXT NOT NULL DEFAULT ""); CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, week INTEGER NOT NULL, date TEXT NOT NULL, notes TEXT NOT NULL, results TEXT NOT NULL); CREATE TABLE IF NOT EXISTS upgrades(id INTEGER PRIMARY KEY, player INTEGER REFERENCES players(id), week INTEGER NOT NULL, added TEXT NOT NULL, removed TEXT NOT NULL, cost INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY);')
+ columns={r['name'] for r in c.execute('PRAGMA table_info(players)')}
+ for column in ('commander','art','card_url','artist'):
+  if column not in columns: c.execute("ALTER TABLE players ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''")
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
 def settings(c): return json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
 def state(c):
@@ -24,6 +29,16 @@ def integer(v,lo,hi):
  require(type(v) is int and lo<=v<=hi,'Invalid number'); return v
 def string(v,n=500):
  require(isinstance(v,str) and len(v)<=n,'Invalid text'); return v.strip()
+def commander_info(name):
+ if not name: return ('','','','')
+ try:
+  req=Request('https://api.scryfall.com/cards/named?'+urlencode({'exact':name}),headers={'User-Agent':'PreconLeague/1.1 (league dashboard)','Accept':'application/json'})
+  with urlopen(req,timeout=10) as response: card=json.load(response)
+ except (URLError,TimeoutError,ValueError): raise ValueError('Could not find this commander on Scryfall. Check the exact card name or try again.')
+ face=next(iter(card.get('card_faces',[])),{})
+ art=card.get('image_uris',{}).get('art_crop') or face.get('image_uris',{}).get('art_crop','')
+ if urlparse(art).scheme!='https' or urlparse(art).hostname!='cards.scryfall.io': art=''
+ return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
 class Handler(BaseHTTPRequestHandler):
  def reply(self,status,data,headers={}):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
@@ -47,8 +62,16 @@ class Handler(BaseHTTPRequestHandler):
     if not self.admin(c): return self.reply(403,{'error':'Admin login required'})
     s=settings(c); c.execute('BEGIN IMMEDIATE')
     if p=='/api/logout': c.execute('DELETE FROM sessions WHERE token=?',(self.token(),)); c.commit(); return self.reply(200,{'ok':True},{'Set-Cookie':'session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict'})
-    elif p=='/api/player':
-     name=string(d['name'],100); deck=string(d['deck'],200); require(name and deck,'Name and deck required'); link=string(d.get('link',''),1000); require(not link or link.startswith(('https://','http://')),'Use an HTTP(S) deck link'); c.execute('INSERT INTO players(name,deck,link) VALUES(?,?,?)',(name,deck,link))
+    elif p in ('/api/player','/api/edit-player'):
+     name=string(d['name'],100); deck=string(d['deck'],200); require(name and deck,'Name and deck required'); link=string(d.get('link',''),1000); require(not link or link.startswith(('https://','http://')),'Use an HTTP(S) deck link')
+     commander=string(d.get('commander',''),200)
+     old=None
+     if p=='/api/edit-player':
+      pid=integer(d['id'],1,10**9); old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')
+     else: require(c.execute('SELECT COUNT(*) FROM players').fetchone()[0]<4,'All four player slots are filled')
+     info=tuple(old[k] for k in ('commander','art','card_url','artist')) if old and old['commander']==commander and old['art'] else commander_info(commander)
+     if old: c.execute('UPDATE players SET name=?,deck=?,link=?,commander=?,art=?,card_url=?,artist=? WHERE id=?',(name,deck,link,*info,pid))
+     else: c.execute('INSERT INTO players(name,deck,link,commander,art,card_url,artist) VALUES(?,?,?,?,?,?,?)',(name,deck,link,*info))
     elif p=='/api/settings':
      name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
      for r in d['scoring']:
