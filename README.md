@@ -27,3 +27,7 @@ Sign in with username `admin` and the existing `ADMIN_PASSWORD`. On Players, reg
 
 ## Administration
 Sign in as `admin` to access the Admin tab. Add/edit/remove/restore players, create or reset their logins, and edit season name, length, upgrade budget, card limit, rollover, rules and scoring. Removing a player archives their profile, revokes sessions and hides them from the active standings and future game/upgrade selection. Past game reports and upgrades remain intact. Restore a removed player if a slot is free; their previous login and scores return. There are at most four active players. Game reporting and upgrade recording remain admin-only. Scoring rule edits apply to future game reports, not previous results.
+
+
+## Precon catalog and artwork
+Player and admin profile forms offer a searchable MTGJSON Commander precon catalog (daily disk cache; stale catalog fallback), original commander selection and a Scryfall unique-art picker. Manual entry remains available. Selected artwork is validated server-side against the commander and saved with artist credit. Internet access from the container to mtgjson.com and api.scryfall.com and from browsers to cards.scryfall.io is required. Catalog coverage follows MTGJSON; alternate commanders not in the catalog's commander section may be entered manually. Artwork results use the first Scryfall result page.

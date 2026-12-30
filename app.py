@@ -1,6 +1,6 @@
 import os, sqlite3, json, secrets, hmac, hashlib, time, re, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, urlencode
+from urllib.parse import urlparse, urlencode, parse_qs, quote
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 from pathlib import Path
@@ -63,6 +63,49 @@ def commander_info(name):
  art=card.get('image_uris',{}).get('art_crop') or face.get('image_uris',{}).get('art_crop','')
  if urlparse(art).scheme!='https' or urlparse(art).hostname!='cards.scryfall.io': art=''
  return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
+CATALOG_LOCK=threading.Lock()
+CATALOG_PATH=Path(DB).parent/'precons.json'
+def remote_json(url,limit=8*1024*1024):
+ req=Request(url,headers={'User-Agent':'PreconLeague/1.2 (league dashboard)','Accept':'application/json'})
+ try:
+  with urlopen(req,timeout=20) as response:
+   raw=response.read(limit+1)
+  require(len(raw)<=limit,'Catalog response too large')
+  return json.loads(raw)
+ except (URLError,TimeoutError,ValueError) as e: raise ValueError('Card or deck catalog unavailable. Please retry or enter details manually.') from e
+def precon_catalog():
+ with CATALOG_LOCK:
+  if CATALOG_PATH.exists() and time.time()-CATALOG_PATH.stat().st_mtime<86400:
+   try: return json.loads(CATALOG_PATH.read_text())
+   except (OSError,ValueError): pass
+  try:
+   data=remote_json('https://mtgjson.com/api/v5/DeckList.json')['data']
+   decks=[{'name':d['name'],'code':d.get('code',''),'file':d['fileName'],'date':d.get('releaseDate','')} for d in data if 'commander' in d.get('type','').lower() and d.get('fileName')]
+   require(decks,'No Commander decks found')
+   decks.sort(key=lambda d:(d['date'],d['name']),reverse=True)
+   CATALOG_PATH.write_text(json.dumps(decks))
+   return decks
+  except (ValueError,OSError,KeyError,TypeError):
+   if CATALOG_PATH.exists(): return json.loads(CATALOG_PATH.read_text())
+   raise ValueError('Precon catalog unavailable. Enter the precon manually.')
+def art_options(name):
+ require(name and len(name)<=200,'Enter a commander name first')
+ result=remote_json('https://api.scryfall.com/cards/search?'+urlencode({'q':'!"'+name.replace('"','')+'"','unique':'art','order':'released','dir':'desc'}))
+ options=[]
+ for card in result.get('data',[]):
+  face=next(iter(card.get('card_faces',[])),{})
+  art=card.get('image_uris',{}).get('art_crop') or face.get('image_uris',{}).get('art_crop','')
+  if urlparse(art).scheme=='https' and urlparse(art).hostname=='cards.scryfall.io':
+   options.append({'id':card['id'],'art':art,'set':card.get('set_name',''),'number':card.get('collector_number',''),'artist':card.get('artist') or face.get('artist',''),'name':card['name']})
+ return options
+def selected_art(name,printing):
+ require(re.fullmatch(r'[0-9a-fA-F-]{36}',printing),'Invalid artwork selection')
+ card=remote_json('https://api.scryfall.com/cards/'+printing)
+ require(card.get('name','').casefold()==name.casefold(),'Artwork must belong to the selected commander')
+ face=next(iter(card.get('card_faces',[])),{})
+ art=card.get('image_uris',{}).get('art_crop') or face.get('image_uris',{}).get('art_crop','')
+ require(urlparse(art).scheme=='https' and urlparse(art).hostname=='cards.scryfall.io','No artwork available for this printing')
+ return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
 class Handler(BaseHTTPRequestHandler):
  def reply(self,status,data,headers={}):
   raw=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(raw))); [self.send_header(k,v) for k,v in headers.items()]; self.end_headers(); self.wfile.write(raw)
@@ -86,6 +129,19 @@ class Handler(BaseHTTPRequestHandler):
     data={**state(c),'admin':admin,'me':pid}
     if admin: data['accounts']=[dict(r) for r in c.execute('SELECT player_id,username FROM accounts')]
     self.reply(200,data)
+  elif p in ('/api/precons','/api/precon-detail','/api/commander-art'):
+   with closing(connect()) as c:
+    if not self.admin(c) and self.player_id(c) is None: return self.reply(403,{'error':'Login required'})
+   try:
+    q=parse_qs(urlparse(self.path).query)
+    if p=='/api/precons': return self.reply(200,{'decks':precon_catalog()})
+    if p=='/api/precon-detail':
+     filename=q.get('file',[''])[0]
+     require(any(d['file']==filename for d in precon_catalog()),'Unknown precon')
+     data=remote_json('https://mtgjson.com/api/v5/decks/'+quote(filename,safe='')+'.json')['data']
+     return self.reply(200,{'commanders':list(dict.fromkeys(c['name'] for c in data.get('commander',[]) if c.get('name')))})
+    return self.reply(200,{'art':art_options(q.get('name',[''])[0])})
+   except (ValueError,KeyError,TypeError,OSError) as e: return self.reply(400,{'error':str(e)})
   elif p in ['/','/index.html']:
    raw=Path(__file__).with_name('index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
   else: self.reply(404,{'error':'Not found'})
@@ -150,7 +206,8 @@ class Handler(BaseHTTPRequestHandler):
       require(p!='/api/profile' or me is not None,'Player login required')
       pid=me if p=='/api/profile' else integer(d['id'],1,10**9); old=c.execute('SELECT * FROM players WHERE id=?',(pid,)).fetchone(); require(old,'Unknown player')
      else: require(c.execute('SELECT COUNT(*) FROM players WHERE active=1').fetchone()[0]<4,'All four player slots are filled')
-     info=tuple(old[k] for k in ('commander','art','card_url','artist')) if old and old['commander']==commander and old['art'] else commander_info(commander)
+     printing=string(d.get('art_printing',''),64)
+     info=selected_art(commander,printing) if printing else tuple(old[k] for k in ('commander','art','card_url','artist')) if old and old['commander']==commander and old['art'] else commander_info(commander)
      if old: c.execute('UPDATE players SET name=?,deck=?,link=?,commander=?,art=?,card_url=?,artist=? WHERE id=?',(name,deck,link,*info,pid))
      else: c.execute('INSERT INTO players(name,deck,link,commander,art,card_url,artist) VALUES(?,?,?,?,?,?,?)',(name,deck,link,*info))
     elif p=='/api/settings':
