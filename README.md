@@ -1,0 +1,21 @@
+# Commander Precon League
+A self-contained, responsive league website using Python's standard library and SQLite. No external database or package installation required.
+
+## Deploy
+Copy this directory to your Docker host. In the directory:
+
+```sh
+cp .env.example .env
+# edit .env and set a strong ADMIN_PASSWORD
+ docker compose up -d --build
+```
+Open `http://YOUR-HOST:8080`. Sign in using Admin login. The public dashboard is read-only; the administrator registers players, reports games, records swaps, and configures rules. For Dockhand, deploy the compose file with this directory as build context (or use a Git repository containing these files). Supply the same environment variables in Dockhand. For HTTPS behind a reverse proxy, set SECURE_COOKIE=1. Do not expose the site over public plain HTTP. Use a strong password and proxy rate limiting; there is no built-in brute-force protection.
+
+## Defaults
+8 weeks, week 1 stock, $10/week with budget rollover, 5 swaps/week, 2 participation points, 3 win points, 2 sportsmanship points. All are editable except week 1 stock and scoring history. Ties in points break on wins; equal points and wins share rank. Game reports store scoring snapshots, so future rule changes do not recalculate earlier games. Game and swap records can be deleted and re-entered. Card names/prices are manually entered; legality, actual deck contents, and game truth are not independently verified. One season per database; public data includes names and deck links. No player accounts or multi-season support yet.
+
+## Persistence
+SQLite is stored in the `league-data` named volume. Back up the volume while the service is stopped. Do not run multiple replicas against separate databases. Changing the password does not revoke existing session tokens; clear the sessions table while stopped if revocation is needed.
+
+## Dockhand Git deployment
+Use repository `https://github.com/elecompte/PreconLeague.git`, branch `main`, Compose path `compose.yaml`. Set `ADMIN_PASSWORD`, optionally `LEAGUE_PORT` (default 8080) and `SECURE_COOKIE` (1 for HTTPS). Deploy as a Compose stack, not Swarm. Keep the named data volume across redeployments.
