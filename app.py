@@ -1,4 +1,4 @@
-import os, sqlite3, json, secrets, hmac, hashlib, time, re, threading
+import os, sqlite3, json, secrets, hmac, hashlib, time, re, threading, tempfile, zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urlencode, parse_qs, quote
 from urllib.request import Request, urlopen
@@ -73,20 +73,66 @@ def remote_json(url,limit=8*1024*1024):
   require(len(raw)<=limit,'Catalog response too large')
   return json.loads(raw)
  except (URLError,TimeoutError,ValueError) as e: raise ValueError('Card or deck catalog unavailable. Please retry or enter details manually.') from e
+def deck_commanders(data):
+ return list(dict.fromkeys(c['name'] for c in (data.get('commander') or []) if c.get('name')))
+def enrich_catalog(decks):
+ # Download the published archive once instead of issuing hundreds of requests.
+ req=Request('https://mtgjson.com/api/v5/AllDeckFiles.zip',headers={'User-Agent':'PreconLeague/1.3 (league dashboard)'})
+ with tempfile.TemporaryFile() as tmp:
+  with urlopen(req,timeout=45) as response:
+   size=0
+   while True:
+    chunk=response.read(1024*1024)
+    if not chunk: break
+    size+=len(chunk); require(size<=256*1024*1024,'Deck archive exceeds download limit'); tmp.write(chunk)
+  tmp.seek(0)
+  with zipfile.ZipFile(tmp) as archive:
+   members={Path(m.filename).name:m for m in archive.infolist() if not m.is_dir()}
+   for deck in decks:
+    filename=deck['file']
+    member=members.get(filename if filename.endswith('.json') else filename+'.json')
+    if member is None or member.file_size>8*1024*1024: continue
+    data=json.loads(archive.read(member))
+    deck['commanders']=deck_commanders(data.get('data',data))
+ return decks
 def precon_catalog():
  with CATALOG_LOCK:
-  if CATALOG_PATH.exists() and time.time()-CATALOG_PATH.stat().st_mtime<86400:
-   try: return json.loads(CATALOG_PATH.read_text())
-   except (OSError,ValueError): pass
+  cached=[]
+  try:
+   if CATALOG_PATH.exists(): cached=json.loads(CATALOG_PATH.read_text())
+  except (OSError,ValueError): pass
+  if cached and all('commanders' in d for d in cached) and time.time()-CATALOG_PATH.stat().st_mtime<86400: return cached
   try:
    data=remote_json('https://mtgjson.com/api/v5/DeckList.json')['data']
-   decks=[{'name':d['name'],'code':d.get('code',''),'file':d['fileName'],'date':d.get('releaseDate','')} for d in data if 'commander' in d.get('type','').lower() and d.get('fileName')]
+   decks=[{'name':d['name'],'code':d.get('code',''),'file':d['fileName'],'date':d.get('releaseDate') or ''} for d in data if 'commander' in d.get('type','').lower() and d.get('fileName')]
    require(decks,'No Commander decks found')
    decks.sort(key=lambda d:(d['date'],d['name']),reverse=True)
-   CATALOG_PATH.write_text(json.dumps(decks))
+   try:
+    enrich_catalog(decks)
+   except (URLError,TimeoutError,OSError,ValueError,zipfile.BadZipFile,KeyError):
+    pass
+   # Reuse old commander metadata on partial failures.
+   old={d['file']:d.get('commanders') for d in cached}
+   for d in decks:
+    if 'commanders' not in d and old.get(d['file']) is not None: d['commanders']=old[d['file']]
+   if not all('commanders' in d for d in decks):
+    # Fallback for missing archive entries; bounded parallel requests.
+    from concurrent.futures import ThreadPoolExecutor
+    def fill(d):
+     try:
+      filename=d['file'].removesuffix('.json')
+      data=remote_json('https://mtgjson.com/api/v5/decks/'+quote(filename,safe='')+'.json')['data']
+      d['commanders']=deck_commanders(data)
+     except (ValueError,KeyError,TypeError): pass
+    missing=[d for d in decks if 'commanders' not in d]
+    # Avoid a lengthy request storm if the upstream is unavailable.
+    if len(missing)<=12:
+     with ThreadPoolExecutor(max_workers=3) as pool: list(pool.map(fill,missing))
+   temp=CATALOG_PATH.with_suffix('.tmp')
+   temp.write_text(json.dumps(decks)); temp.replace(CATALOG_PATH)
    return decks
   except (ValueError,OSError,KeyError,TypeError):
-   if CATALOG_PATH.exists(): return json.loads(CATALOG_PATH.read_text())
+   if cached: return cached
    raise ValueError('Precon catalog unavailable. Enter the precon manually.')
 def art_options(name):
  require(name and len(name)<=200,'Enter a commander name first')
@@ -137,9 +183,11 @@ class Handler(BaseHTTPRequestHandler):
     if p=='/api/precons': return self.reply(200,{'decks':precon_catalog()})
     if p=='/api/precon-detail':
      filename=q.get('file',[''])[0]
-     require(any(d['file']==filename for d in precon_catalog()),'Unknown precon')
-     data=remote_json('https://mtgjson.com/api/v5/decks/'+quote(filename,safe='')+'.json')['data']
-     return self.reply(200,{'commanders':list(dict.fromkeys(c['name'] for c in data.get('commander',[]) if c.get('name')))})
+     deck=next((d for d in precon_catalog() if d['file']==filename),None)
+     require(deck,'Unknown precon')
+     if 'commanders' in deck: return self.reply(200,{'commanders':deck['commanders']})
+     data=remote_json('https://mtgjson.com/api/v5/decks/'+quote(filename.removesuffix('.json'),safe='')+'.json')['data']
+     return self.reply(200,{'commanders':deck_commanders(data)})
     return self.reply(200,{'art':art_options(q.get('name',[''])[0])})
    except (ValueError,KeyError,TypeError,OSError) as e: return self.reply(400,{'error':str(e)})
   elif p in ['/','/index.html']:

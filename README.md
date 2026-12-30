@@ -31,3 +31,6 @@ Sign in as `admin` to access the Admin tab. Add/edit/remove/restore players, cre
 
 ## Precon catalog and artwork
 Player and admin profile forms offer a searchable MTGJSON Commander precon catalog (daily disk cache; stale catalog fallback), original commander selection and a Scryfall unique-art picker. Manual entry remains available. Selected artwork is validated server-side against the commander and saved with artist credit. Internet access from the container to mtgjson.com and api.scryfall.com and from browsers to cards.scryfall.io is required. Catalog coverage follows MTGJSON; alternate commanders not in the catalog's commander section may be entered manually. Artwork results use the first Scryfall result page.
+
+
+The precon picker now searches both deck names and the original commander names indexed from MTGJSON AllDeckFiles.zip. The enriched index is stored in the persistent data volume and refreshed daily. First search may take longer while the archive is downloaded; unavailable commander metadata is explicitly indicated and manual entry remains available. Commander search includes the catalog's commander field, not every possible alternate commander in the 99.
