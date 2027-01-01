@@ -69,7 +69,7 @@ def string(v,n=500):
 def password_digest(password,salt):
  return hashlib.scrypt(password.encode(),salt=bytes.fromhex(salt),n=32768,r=8,p=1,maxmem=64*1024*1024).hex()
 def new_password(password):
- require(isinstance(password,str) and 12<=len(password)<=128,'Use a password of 12–128 characters')
+ require(isinstance(password,str) and 8<=len(password)<=128,'Use a password of 8–128 characters')
  salt=secrets.token_hex(16)
  return salt,password_digest(password,salt)
 def check_password(password,salt,digest):
@@ -409,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
    with closing(connect()) as c:
     admin=self.admin(c); pid=self.player_id(c)
     data={**state(c),'admin':admin,'me':pid}
-    if admin: data['accounts']=[dict(r) for r in c.execute('SELECT player_id,username FROM accounts')]
+    if admin: data['accounts']=[dict(r) for r in c.execute('SELECT player_id,username,password_hash<>"" AS password_set FROM accounts')]
     data['discord_enabled']=bool(discord_config())
     attach_discord(c,data['players'],admin,pid)
     backfill_art(c,data['players'])
@@ -465,13 +465,25 @@ class Handler(BaseHTTPRequestHandler):
      c.commit(); return self.reply(200,result)
     if p=='/api/login':
      if not allow_login(self.client_address[0]): return self.reply(429,{'error':'Too many login attempts. Try again in a minute.'})
-     password=d.get('password',''); username=string(d.get('username','admin'),64)
+     password=d.get('password',''); username=string(d.get('username',''),64)
+     c.execute('BEGIN IMMEDIATE')
      pid=None
+     if d.get('identify'):
+      pending=c.execute("SELECT a.password_hash FROM accounts a JOIN players p ON p.id=a.player_id WHERE a.username=? AND p.active=1",(username,)).fetchone()
+      return self.reply(200,{'setup_required':True} if pending and not pending[0] else {'password_required':True})
      if username.lower()=='admin':
       valid=isinstance(password,str) and len(password)<=1024 and hmac.compare_digest(password.encode(),PASSWORD.encode())
      else:
       account=c.execute('SELECT a.* FROM accounts a JOIN players p ON p.id=a.player_id WHERE a.username=? AND p.active=1',(username,)).fetchone()
-      valid=check_password(password,account['salt'] if account else '0'*32,account['password_hash'] if account else '0'*64)
+      if account and not account['password_hash']:
+       if not d.get('setup'): return self.reply(200,{'setup_required':True})
+       require(password==d.get('confirm'),'Passwords do not match')
+       salt,hashed=new_password(password)
+       c.execute("UPDATE accounts SET salt=?,password_hash=? WHERE player_id=? AND password_hash=''",(salt,hashed,account['player_id']))
+       valid=True
+      else:
+       require(not d.get('setup'),'Password already configured. Sign in normally.')
+       valid=check_password(password,account['salt'] if account else '0'*32,account['password_hash'] if account else '0'*64)
       if account: pid=account['player_id']
      if not valid: return self.reply(403,{'error':'Incorrect username or password'})
      t=secrets.token_urlsafe(32); age=7*86400
@@ -521,7 +533,10 @@ class Handler(BaseHTTPRequestHandler):
     elif p=='/api/account':
      pid=integer(d['id'],1,10**9); require(c.execute('SELECT 1 FROM players WHERE id=?',(pid,)).fetchone(),'Unknown player')
      username=string(d['username'],64).lower(); require(re.fullmatch(r'[a-z0-9_.-]{3,64}',username) and username!='admin','Choose a username of 3–64 letters, digits, dots, underscores or hyphens (not admin)')
-     salt,digest=new_password(d['password'])
+     old=c.execute('SELECT * FROM accounts WHERE player_id=?',(pid,)).fetchone()
+     if d.get('password'): salt,digest=new_password(d['password'])
+     elif old and not d.get('reset'): salt,digest=old['salt'],old['password_hash']
+     else: salt,digest='',''
      c.execute('INSERT INTO accounts VALUES(?,?,?,?) ON CONFLICT(player_id) DO UPDATE SET username=excluded.username,salt=excluded.salt,password_hash=excluded.password_hash',(pid,username,salt,digest))
      c.execute('DELETE FROM login_sessions WHERE player_id=?',(pid,))
     elif p=='/api/change-password':
