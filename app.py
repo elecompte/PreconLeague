@@ -573,6 +573,22 @@ class Handler(BaseHTTPRequestHandler):
      for r in d['scoring']:
       require(string(r['id'],100) and r['id'] not in ids and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100)
      maxweek=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1; require(d['weeks']>=maxweek,'Cannot shorten league below recorded week'); c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(d),))
+    elif p=='/api/sample-game':
+     existing=c.execute("SELECT game_id FROM game_imports WHERE source_key='sample:league-test'").fetchone()
+     if existing: return self.reply(200,{'ok':True,'game_id':existing['game_id']})
+     players=c.execute('SELECT id,commander FROM players WHERE active=1 ORDER BY id LIMIT 4').fetchall()
+     require(len(players)>=2,'Register at least two active players first')
+     results=[]; lineup=[]
+     for i,p in enumerate(players):
+      winner=i==0
+      awards=[{'id':r['id'],'name':r['name'],'points':r['points'],'count':1 if r['id']=='play' else int(winner) if r['id']=='win' else 0} for r in s['scoring']]
+      results.append({'player':p['id'],'winner':winner,'awards':awards,'total':sum(x['points']*x['count'] for x in awards)})
+      lineup.append({'player':p['id'],'winner':winner,'commander':p['commander']})
+     week=max(1,min(s['weeks'],c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1))
+     gid=c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,date.today().isoformat(),'SAMPLE GAME — test scoring only. Delete when finished.',json.dumps(results))).lastrowid
+     meta={'source':'Sample','title':'Sample game — scoring test','players':lineup,'draw':False,'turns':10,'duration':60,'bracket':2}
+     c.execute('INSERT INTO game_imports VALUES(?,?,?)',('sample:league-test',gid,json.dumps(meta)))
+     c.commit(); return self.reply(200,{'ok':True,'game_id':gid})
     elif p=='/api/game':
      week=integer(d['week'],1,s['weeks']); rows=d['results']; require(2<=len(rows)<=4,'Choose 2–4 active players'); ids=set(); rules={r['id']:r for r in s['scoring']}; results=[]
      for r in rows:
