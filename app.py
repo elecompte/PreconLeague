@@ -571,7 +571,7 @@ class Handler(BaseHTTPRequestHandler):
     elif p=='/api/settings':
      name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
      for r in d['scoring']:
-      require(string(r['id'],100) and r['id'] not in ids and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100)
+      require(string(r['id'],100) and r['id'] not in ids and r['id']!='__manual_points' and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100)
      maxweek=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1; require(d['weeks']>=maxweek,'Cannot shorten league below recorded week'); c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(d),))
     elif p=='/api/sample-game':
      existing=c.execute("SELECT game_id FROM game_imports WHERE source_key='sample:league-test'").fetchone()
@@ -603,8 +603,17 @@ class Handler(BaseHTTPRequestHandler):
      results=json.loads(record['results']); updates=d['counts']; require(isinstance(updates,dict),'Invalid awards')
      for row in results:
       counts=updates.get(str(row['player']),{})
+      require(isinstance(counts,dict),'Invalid player awards')
+      existing={a['id'] for a in row['awards']}
+      for rule in s['scoring']:
+       rid=rule['id']
+       if rid not in existing and rid not in ('play','win','__manual_points') and counts.get(rid,0)!=0:
+        row['awards'].append({'id':rid,'name':rule['name'],'points':rule['points'],'count':0})
+      if '__manual_points' in counts and '__manual_points' not in existing:
+       row['awards'].append({'id':'__manual_points','name':'Manual points adjustment','points':1,'count':0})
       for a in row['awards']:
-       if a['id'] not in ('play','win') and a['id'] in counts: a['count']=integer(counts[a['id']],0,100)
+       if a['id'] not in ('play','win') and a['id'] in counts:
+        a['count']=integer(counts[a['id']],-1000 if a['id']=='__manual_points' else 0,1000 if a['id']=='__manual_points' else 100)
       row['total']=sum(a['points']*a['count'] for a in row['awards'])
      c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
     elif p=='/api/upgrade':
