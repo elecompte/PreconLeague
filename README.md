@@ -62,3 +62,5 @@ The optional league-discord service uses the existing Discord application's bot 
 
 ## First login
 Admins can save a player username without a password. The player enters that username and creates an 8–128 character password on first login. Existing passwords are retained unless explicitly replaced or reset. A pending username is claimable by anyone who knows it; share privately and have players enroll promptly. For stronger enrollment security, set a temporary password instead. Admin authentication is unchanged.
+
+The sign-in dialog now uses active player cards with cached commander artwork, and a separate administrator option. Player selection resolves the account on the server using its roster ID; usernames and password hashes are not sent to the public browser. Existing username-based API requests remain supported. Unclaimed accounts can be claimed by anyone selecting the player, so use an admin-assigned password if the site is publicly reachable or arrange immediate first login.

@@ -468,6 +468,11 @@ class Handler(BaseHTTPRequestHandler):
      password=d.get('password',''); username=string(d.get('username',''),64)
      c.execute('BEGIN IMMEDIATE')
      pid=None
+     if 'player_id' in d:
+      selected=integer(d['player_id'],1,10**9)
+      selected_account=c.execute('SELECT a.username FROM accounts a JOIN players p ON p.id=a.player_id WHERE p.id=? AND p.active=1',(selected,)).fetchone()
+      if not selected_account: return self.reply(400,{'error':'This player has no login yet. Ask your league administrator to create one.'})
+      username=selected_account['username']
      if d.get('identify'):
       pending=c.execute("SELECT a.password_hash FROM accounts a JOIN players p ON p.id=a.player_id WHERE a.username=? AND p.active=1",(username,)).fetchone()
       return self.reply(200,{'setup_required':True} if pending and not pending[0] else {'password_required':True})
