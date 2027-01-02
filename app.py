@@ -67,6 +67,39 @@ def require(v,msg):
  if not v: raise ValueError(msg)
 def integer(v,lo,hi):
  require(type(v) is int and lo<=v<=hi,'Invalid number'); return v
+def validate_week_allowances(overrides,weeks):
+ require(isinstance(overrides,dict),'Invalid weekly allowances')
+ for week,allowance in overrides.items():
+  require(isinstance(week,str) and week in {str(w) for w in range(2,weeks+1)},'Invalid allowance week')
+  require(isinstance(allowance,dict) and set(allowance)<= {'budgetCents','cardLimit'},'Invalid weekly allowance')
+  if 'budgetCents' in allowance: integer(allowance['budgetCents'],0,1000000)
+  if 'cardLimit' in allowance: integer(allowance['cardLimit'],0,100)
+ return {week:allowance for week,allowance in overrides.items() if allowance}
+
+def week_allowance(s,week):
+ if week==1: return 0,0
+ override=s.get('weekAllowances',{}).get(str(week),{})
+ return override.get('budgetCents',s['budget']*100),override.get('cardLimit',s['cardLimit'])
+
+def validate_upgrade_allowance(s,week,cost,recorded):
+ spent={}
+ used=0
+ for record in recorded:
+  w=record['week']
+  spent[w]=spent.get(w,0)+record['cost']
+  if w==week: used+=1
+ budget,limit=week_allowance(s,week)
+ require(used<limit,f'Week {week} swap limit exceeded')
+ if not s['rollover']:
+  require(spent.get(week,0)+cost<=budget,f'Week {week} upgrade budget exceeded')
+  return
+ remaining=0
+ last_week=max(week,max(spent,default=week))
+ for w in range(2,last_week+1):
+  remaining+=week_allowance(s,w)[0]-spent.get(w,0)
+  if w==week or (w>week and cost>0):
+   require(cost<=remaining,f'Week {w} upgrade budget exceeded')
+
 def string(v,n=500):
  require(isinstance(v,str) and len(v)<=n,'Invalid text'); return v.strip()
 def password_digest(password,salt):
@@ -734,6 +767,10 @@ class Handler(BaseHTTPRequestHandler):
      else: c.execute('INSERT INTO players(name,deck,link,commander,art,card_url,artist) VALUES(?,?,?,?,?,?,?)',(name,deck,link,*info))
     elif p=='/api/settings':
      name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
+     overrides=d.get('weekAllowances')
+     if 'weekAllowances' not in d:
+      overrides={str(w):s.get('weekAllowances',{}).get(str(w),{}) for w in range(2,d['weeks']+1)}
+     d['weekAllowances']=validate_week_allowances(overrides,d['weeks'])
      for r in d['scoring']:
       require(string(r['id'],100) and r['id'] not in ids and r['id']!='__manual_points' and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100); require(r.get('frequency','repeatable') in ('once','repeatable'),'Invalid achievement frequency'); r['frequency']=achievement_type(r)
      maxweek=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1; require(d['weeks']>=maxweek,'Cannot shorten league below recorded week'); c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(d),))
@@ -791,9 +828,9 @@ class Handler(BaseHTTPRequestHandler):
       row['total']=sum(award_total(a) for a in row['awards'])
      c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
     elif p=='/api/upgrade':
-     pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player'); old=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall(); allrows=[(r['week'],r['cost']) for r in old]+[(week,cost)]
-     for w in range(2,s['weeks']+1):
-      require(sum(1 for x,y in allrows if x==w)<=s['cardLimit'],'Weekly card limit exceeded'); require(sum(y for x,y in allrows if (x<=w if s['rollover'] else x==w))<=s['budget']*100*(w-1 if s['rollover'] else 1),'Upgrade budget exceeded')
+     pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player')
+     recorded=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall()
+     validate_upgrade_allowance(s,week,cost,recorded)
      c.execute('INSERT INTO upgrades(player,week,added,removed,cost) VALUES(?,?,?,?,?)',(pid,week,added,removed,cost))
     elif p in ['/api/delete-game','/api/delete-upgrade']:
      table='games' if p.endswith('game') else 'upgrades'; c.execute('DELETE FROM '+table+' WHERE id=?',(integer(d['id'],1,10**9),))

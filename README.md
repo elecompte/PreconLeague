@@ -26,7 +26,7 @@ Sign in with username `admin` and the existing `ADMIN_PASSWORD`. On Players, reg
 
 
 ## Administration
-Sign in as `admin` to access the Admin tab. Add/edit/remove/restore players, create or reset their logins, and edit season name, length, upgrade budget, card limit, rollover, rules and scoring. Removing a player archives their profile, revokes sessions and hides them from the active standings and future game/upgrade selection. Past game reports and upgrades remain intact. Restore a removed player if a slot is free; their previous login and scores return. There are at most four active players. Game reporting and upgrade recording remain admin-only. Scoring rule edits apply to future game reports, not previous results.
+Sign in as `admin` to access the Admin tab. Add/edit/remove/restore players, create or reset their logins, and edit season name, length, default upgrade budget and swap limit, per-week allowances, rollover, rules and scoring. Under **Weekly upgrade limits**, leave either field blank to inherit its default. With rollover enabled, a player’s budget is the sum of the weekly allowances through the selected week minus spending to date. Swap limits reset every week. Removing a player archives their profile, revokes sessions and hides them from the active standings and future game/upgrade selection. Past game reports and upgrades remain intact. Restore a removed player if a slot is free; their previous login and scores return. There are at most four active players. Game reporting and upgrade recording remain admin-only. Scoring rule edits apply to future game reports, not previous results.
 
 
 ## Precon catalog and artwork
