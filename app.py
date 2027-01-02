@@ -17,7 +17,7 @@ def connect():
  c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 LEGACY_STOCK_RULE='Week 1: no upgrades.\nStarting week 2, upgrades are allowed within the weekly limits.'
 UPGRADE_RULE='Upgrades are allowed from Week 1 within the weekly limits.'
-DEFAULT={'name':'Commander Precon League','weeks':8,'budget':10,'cardLimit':5,'rollover':True,'rules':'Start with an unmodified Commander precon.\n'+UPGRADE_RULE+'\nFollow normal Commander legality.\nNo new Game Changers or intentional two-card infinite combos.','scoring':[{'id':'play','name':'Participation','points':2},{'id':'win','name':'Win','points':3},{'id':'sport','name':'Sportsmanship','points':2}]}
+DEFAULT={'name':'Commander Precon League','weeks':8,'budget':10,'cardLimit':5,'rollover':True,'week1Rollover':False,'rules':'Start with an unmodified Commander precon.\n'+UPGRADE_RULE+'\nFollow normal Commander legality.\nNo new Game Changers or intentional two-card infinite combos.','scoring':[{'id':'play','name':'Participation','points':2},{'id':'win','name':'Win','points':3},{'id':'sport','name':'Sportsmanship','points':2}]}
 with closing(connect()) as c, c:
  c.executescript('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, deck TEXT NOT NULL, link TEXT NOT NULL DEFAULT ""); CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, week INTEGER NOT NULL, date TEXT NOT NULL, notes TEXT NOT NULL, results TEXT NOT NULL); CREATE TABLE IF NOT EXISTS upgrades(id INTEGER PRIMARY KEY, player INTEGER REFERENCES players(id), week INTEGER NOT NULL, added TEXT NOT NULL, removed TEXT NOT NULL, cost INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY);')
  columns={r['name'] for r in c.execute('PRAGMA table_info(players)')}
@@ -86,6 +86,12 @@ def week_allowance(s,week):
  override=s.get('weekAllowances',{}).get(str(week),{})
  return override.get('budgetCents',s['budget']*100),override.get('cardLimit',s['cardLimit'])
 
+def budget_start_week(s,week):
+ if week==1: return 1
+ week1_rollover=s.get('week1Rollover',False)
+ if s['rollover']: return 1 if week1_rollover else 2
+ return 1 if week==2 and week1_rollover else week
+
 def validate_upgrade_allowance(s,week,cost,recorded):
  spent={}
  used=0
@@ -93,17 +99,14 @@ def validate_upgrade_allowance(s,week,cost,recorded):
   w=record['week']
   spent[w]=spent.get(w,0)+record['cost']
   if w==week: used+=1
- budget,limit=week_allowance(s,week)
+ _,limit=week_allowance(s,week)
  require(used<limit,f'Week {week} swap limit exceeded')
- if not s['rollover']:
-  require(spent.get(week,0)+cost<=budget,f'Week {week} upgrade budget exceeded')
-  return
- remaining=0
- last_week=max(week,max(spent,default=week))
- for w in range(1,last_week+1):
-  remaining+=week_allowance(s,w)[0]-spent.get(w,0)
-  if w==week or (w>week and cost>0):
-   require(cost<=remaining,f'Week {w} upgrade budget exceeded')
+ last_week=max(week,max(spent,default=week)) if cost else week
+ for w in range(week,last_week+1):
+  start=budget_start_week(s,w)
+  if start>week: continue
+  remaining=sum(week_allowance(s,x)[0]-spent.get(x,0) for x in range(start,w+1))
+  require(cost<=remaining,f'Week {w} upgrade budget exceeded')
 
 def string(v,n=500):
  require(isinstance(v,str) and len(v)<=n,'Invalid text'); return v.strip()
@@ -772,6 +775,8 @@ class Handler(BaseHTTPRequestHandler):
      else: c.execute('INSERT INTO players(name,deck,link,commander,art,card_url,artist) VALUES(?,?,?,?,?,?,?)',(name,deck,link,*info))
     elif p=='/api/settings':
      name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
+     d.setdefault('week1Rollover',s.get('week1Rollover',False))
+     require(type(d['week1Rollover']) is bool,'Invalid Week 1 rollover')
      overrides=d.get('weekAllowances')
      if 'weekAllowances' not in d:
       overrides={str(w):s.get('weekAllowances',{}).get(str(w),{}) for w in range(1,d['weeks']+1)}
