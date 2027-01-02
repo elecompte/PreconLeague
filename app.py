@@ -246,6 +246,30 @@ def sync_authorized(headers):
  secret=os.getenv('LEAGUE_SYNC_TOKEN','')
  supplied=headers.get('Authorization','')
  return len(secret)>=32 and hmac.compare_digest(supplied.encode(),('Bearer '+secret).encode())
+def award_total(a):
+ return a.get('awarded_points',a['count']*a['points'])
+def apply_point_distribution(results, rules, distribution):
+ require(isinstance(distribution,dict),'Invalid point distribution')
+ require(set(distribution)=={str(row['player']) for row in results},'Game roster changed; reopen game details')
+ for row in results:
+  updates=distribution[str(row['player'])]
+  require(isinstance(updates,dict),'Invalid player points')
+  saved={a['id']:a for a in row['awards']}
+  available={**{rule['id']:rule for rule in rules},'__manual_points':{'id':'__manual_points','name':'Manual points adjustment','points':1}}
+  for rid,value in updates.items():
+   integer(value,-10000,10000)
+   require(rid in saved or rid in available,'Unknown scoring rule; reopen game details')
+   if rid not in saved:
+    if value==0: continue
+    rule=available[rid]
+    award={'id':rid,'name':rule['name'],'points':rule['points'],'count':0}
+    row['awards'].append(award); saved[rid]=award
+   award=saved[rid]
+   if value==award_total(award): continue
+   # The recorded result/count is independent of the points awarded.
+   award['awarded_points']=value
+  row['total']=sum(award_total(a) for a in row['awards'])
+ return results
 def sync_game(c,d):
  key=string(d['source_key'],180)
  require(re.fullmatch(r'(convoke|manual):[0-9a-f-]{36}',key),'Invalid source game ID')
@@ -281,7 +305,7 @@ def sync_game(c,d):
   else:
    for rid,rule in rules.items():
     awards.append({'id':rid,'name':rule['name'],'points':rule['points'],'count':1 if rid=='play' else int(p['winner']) if rid=='win' else 0})
-  results.append({'player':p['player'],'winner':p['winner'],'awards':awards,'total':sum(a['count']*a['points'] for a in awards)})
+  results.append({'player':p['player'],'winner':p['winner'],'awards':awards,'total':sum(award_total(a) for a in awards)})
  meta={'source':'PodMetrics','title':string(d.get('title',''),160),'played_on':stamp,'draw':draw,'players':lineup}
  for k in ('duration','turns','bracket'):
   v=d.get(k); meta[k]=None if v is None else integer(v,1,5 if k=='bracket' else 100000)
@@ -595,12 +619,17 @@ class Handler(BaseHTTPRequestHandler):
       pid=integer(r['player'],1,10**9); require(pid not in ids and c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Invalid or duplicate player'); ids.add(pid); awards=[]
       for rid,count in r['counts'].items():
        require(rid in rules,'Unknown score rule'); integer(count,0,100); rule=rules[rid]; awards.append({'name':rule['name'],'count':count,'points':rule['points'],'id':rid})
-      results.append({'player':pid,'awards':awards,'total':sum(a['count']*a['points'] for a in awards)})
+      results.append({'player':pid,'awards':awards,'total':sum(award_total(a) for a in awards)})
      require(sum(a['count'] for r in results for a in r['awards'] if a['id']=='win')<=1,'Only one winner per game'); c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,string(d['date'],20),string(d.get('notes',''),2000),json.dumps(results)))
     elif p=='/api/game-awards':
      gid=integer(d['id'],1,10**9)
      record=c.execute('SELECT results FROM games WHERE id=?',(gid,)).fetchone(); require(record,'Unknown game')
-     results=json.loads(record['results']); updates=d['counts']; require(isinstance(updates,dict),'Invalid awards')
+     results=json.loads(record['results'])
+     if 'distribution' in d:
+      apply_point_distribution(results,s['scoring'],d['distribution'])
+      c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
+      c.commit(); return self.reply(200,{'ok':True})
+     updates=d['counts']; require(isinstance(updates,dict),'Invalid awards')
      for row in results:
       counts=updates.get(str(row['player']),{})
       require(isinstance(counts,dict),'Invalid player awards')
@@ -614,7 +643,8 @@ class Handler(BaseHTTPRequestHandler):
       for a in row['awards']:
        if a['id'] not in ('play','win') and a['id'] in counts:
         a['count']=integer(counts[a['id']],-1000 if a['id']=='__manual_points' else 0,1000 if a['id']=='__manual_points' else 100)
-      row['total']=sum(a['points']*a['count'] for a in row['awards'])
+        a.pop('awarded_points',None)
+      row['total']=sum(award_total(a) for a in row['awards'])
      c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
     elif p=='/api/upgrade':
      pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player'); old=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall(); allrows=[(r['week'],r['cost']) for r in old]+[(week,cost)]

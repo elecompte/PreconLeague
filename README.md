@@ -64,3 +64,7 @@ The optional league-discord service uses the existing Discord application's bot 
 Admins can save a player username without a password. The player enters that username and creates an 8–128 character password on first login. Existing passwords are retained unless explicitly replaced or reset. A pending username is claimable by anyone who knows it; share privately and have players enroll promptly. For stronger enrollment security, set a temporary password instead. Admin authentication is unchanged.
 
 The sign-in dialog now uses active player cards with cached commander artwork, and a separate administrator option. Player selection resolves the account on the server using its roster ID; usernames and password hashes are not sent to the public browser. Existing username-based API requests remain supported. Unclaimed accounts can be claimed by anyone selecting the player, so use an admin-assigned password if the site is publicly reachable or arrange immediate first login.
+
+
+## Game point distribution
+Administrators can edit exact signed points per achievement and player in the game details matrix. Tap the suggested award to toggle it, adjust by one point or type an exact value. The total updates before saving. Historical rule values and existing scores are retained until edited. Explicit point overrides survive PodMetrics re-sync, even for participation/win scoring; the recorded game winner is independent of the points awarded. Manual adjustments remain available. No schema migration is needed.
