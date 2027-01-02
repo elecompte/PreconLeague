@@ -246,6 +246,36 @@ def sync_authorized(headers):
  secret=os.getenv('LEAGUE_SYNC_TOKEN','')
  supplied=headers.get('Authorization','')
  return len(secret)>=32 and hmac.compare_digest(supplied.encode(),('Bearer '+secret).encode())
+def achievement_type(rule):
+ return 'once' if rule['id'] in ('play','win') else rule.get('frequency','repeatable')
+def apply_achievement_counts(results,rules,distribution):
+ require(isinstance(distribution,dict) and set(distribution)=={str(row['player']) for row in results},'Invalid game roster')
+ available={rule['id']:rule for rule in rules}
+ for row in results:
+  updates=distribution[str(row['player'])]
+  require(isinstance(updates,dict),'Invalid awards')
+  saved={a['id']:a for a in row['awards']}
+  for rid,value in updates.items():
+   require(rid in saved or rid in available or rid=='__manual_points','Unknown achievement')
+   rule=saved.get(rid) or available.get(rid) or {'id':rid,'name':'Manual adjustment','points':1}
+   if rid=='__manual_points':
+    integer(value,-10000,10000)
+   else:
+    frequency=achievement_type({**rule,'frequency':available.get(rid,{}).get('frequency',achievement_type(rule))})
+    integer(value,0,1 if frequency=='once' else 100)
+   if rid not in saved:
+    if not value: continue
+    award={'id':rid,'name':rule['name'],'points':rule['points'],'count':0}
+    row['awards'].append(award); saved[rid]=award
+   award=saved[rid]
+   if rid in ('play','win'):
+    award['awarded_points']=value*award['points']
+   elif rid=='__manual_points':
+    award['count']=value; award.pop('awarded_points',None)
+   else:
+    award['count']=value; award['frequency']=frequency; award.pop('awarded_points',None)
+  row['total']=sum(award_total(a) for a in row['awards'])
+ return results
 def award_total(a):
  return a.get('awarded_points',a['count']*a['points'])
 def apply_point_distribution(results, rules, distribution):
@@ -304,7 +334,7 @@ def sync_game(c,d):
     awards.append(a)
   else:
    for rid,rule in rules.items():
-    awards.append({'id':rid,'name':rule['name'],'points':rule['points'],'count':1 if rid=='play' else int(p['winner']) if rid=='win' else 0})
+    awards.append({'id':rid,'name':rule['name'],'points':rule['points'],'frequency':achievement_type(rule),'count':1 if rid=='play' else int(p['winner']) if rid=='win' else 0})
   results.append({'player':p['player'],'winner':p['winner'],'awards':awards,'total':sum(award_total(a) for a in awards)})
  meta={'source':'PodMetrics','title':string(d.get('title',''),160),'played_on':stamp,'draw':draw,'players':lineup}
  for k in ('duration','turns','bracket'):
@@ -595,7 +625,7 @@ class Handler(BaseHTTPRequestHandler):
     elif p=='/api/settings':
      name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
      for r in d['scoring']:
-      require(string(r['id'],100) and r['id'] not in ids and r['id']!='__manual_points' and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100)
+      require(string(r['id'],100) and r['id'] not in ids and r['id']!='__manual_points' and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100); require(r.get('frequency','repeatable') in ('once','repeatable'),'Invalid achievement frequency'); r['frequency']=achievement_type(r)
      maxweek=c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1; require(d['weeks']>=maxweek,'Cannot shorten league below recorded week'); c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(d),))
     elif p=='/api/sample-game':
      existing=c.execute("SELECT game_id FROM game_imports WHERE source_key='sample:league-test'").fetchone()
@@ -605,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
      results=[]; lineup=[]
      for i,p in enumerate(players):
       winner=i==0
-      awards=[{'id':r['id'],'name':r['name'],'points':r['points'],'count':1 if r['id']=='play' else int(winner) if r['id']=='win' else 0} for r in s['scoring']]
+      awards=[{'id':r['id'],'name':r['name'],'points':r['points'],'frequency':achievement_type(r),'count':1 if r['id']=='play' else int(winner) if r['id']=='win' else 0} for r in s['scoring']]
       results.append({'player':p['id'],'winner':winner,'awards':awards,'total':sum(x['points']*x['count'] for x in awards)})
       lineup.append({'player':p['id'],'winner':winner,'commander':p['commander']})
      week=max(1,min(s['weeks'],c.execute('SELECT MAX(week) FROM (SELECT week FROM games UNION ALL SELECT week FROM upgrades)').fetchone()[0] or 1))
@@ -618,13 +648,17 @@ class Handler(BaseHTTPRequestHandler):
      for r in rows:
       pid=integer(r['player'],1,10**9); require(pid not in ids and c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Invalid or duplicate player'); ids.add(pid); awards=[]
       for rid,count in r['counts'].items():
-       require(rid in rules,'Unknown score rule'); integer(count,0,100); rule=rules[rid]; awards.append({'name':rule['name'],'count':count,'points':rule['points'],'id':rid})
+       require(rid in rules,'Unknown score rule'); rule=rules[rid]; integer(count,0,1 if achievement_type(rule)=='once' else 100); awards.append({'name':rule['name'],'count':count,'points':rule['points'],'id':rid,'frequency':achievement_type(rule)})
       results.append({'player':pid,'awards':awards,'total':sum(award_total(a) for a in awards)})
      require(sum(a['count'] for r in results for a in r['awards'] if a['id']=='win')<=1,'Only one winner per game'); c.execute('INSERT INTO games(week,date,notes,results) VALUES(?,?,?,?)',(week,string(d['date'],20),string(d.get('notes',''),2000),json.dumps(results)))
     elif p=='/api/game-awards':
      gid=integer(d['id'],1,10**9)
      record=c.execute('SELECT results FROM games WHERE id=?',(gid,)).fetchone(); require(record,'Unknown game')
      results=json.loads(record['results'])
+     if 'achievement_counts' in d:
+      apply_achievement_counts(results,s['scoring'],d['achievement_counts'])
+      c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
+      c.commit(); return self.reply(200,{'ok':True})
      if 'distribution' in d:
       apply_point_distribution(results,s['scoring'],d['distribution'])
       c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))

@@ -11,3 +11,13 @@ class DistributionTests(unittest.TestCase):
   self.assertEqual([row["total"] for row in rows],[5,1])
   self.assertEqual([row["winner"] for row in rows],[True,False])
   self.assertEqual([row["awards"][0]["count"] for row in rows],[1,0])
+
+class AchievementFrequencyTests(unittest.TestCase):
+ def test_frequency(self):
+  from app import apply_achievement_counts
+  rows=[{"player":1,"winner":True,"awards":[],"total":0}]
+  rules=[{"id":"a","name":"Once","points":3,"frequency":"once"},{"id":"b","name":"Repeat","points":2,"frequency":"repeatable"}]
+  apply_achievement_counts(rows,rules,{"1":{"a":1,"b":3}})
+  self.assertEqual(rows[0]["total"],9)
+  with self.assertRaises(ValueError):
+   apply_achievement_counts(rows,rules,{"1":{"a":2}})
