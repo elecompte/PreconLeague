@@ -120,41 +120,37 @@ def market_cents(value):
   pass
  return None
 
-TCGPLAYER_API='https://api.tcgplayer.com'
-TCGPLAYER_LOCK=threading.Lock()
-TCGPLAYER_TOKEN=None
-TCGPLAYER_WORKERS=ThreadPoolExecutor(max_workers=8,thread_name_prefix='tcgplayer')
+TCGCSV_URL='https://tcgcsv.com/tcgplayer/1'
+TCGCSV_LOCK=threading.Lock()
+TCGCSV_WORKERS=ThreadPoolExecutor(max_workers=4,thread_name_prefix='tcgcsv')
+TCGCSV_LAST_REQUEST=0.0
 
-class TCGplayerNotConfigured(ValueError):
- pass
+@lru_cache(maxsize=2)
+def scryfall_tcgplayer_groups(cache_window):
+ sets=remote_json('https://api.scryfall.com/sets',timeout=10)['data']
+ groups={card_set['code']:card_set['tcgplayer_id'] for card_set in sets if card_set.get('tcgplayer_id')}
+ for card_set in sets:
+  parent_group=groups.get(card_set.get('parent_set_code'))
+  if parent_group: groups.setdefault(card_set['code'],parent_group)
+ return groups
 
-def tcgplayer_json(path,token=None,data=None):
- req=Request(TCGPLAYER_API+path,data=data,headers={'Accept':'application/json','User-Agent':'PreconLeague/1.2 (league dashboard)'})
- if token: req.add_unredirected_header('Authorization','Bearer '+token)
- if data is not None: req.add_header('Content-Type','application/x-www-form-urlencoded')
- with build_opener(NoArtRedirect()).open(req,timeout=7) as response:
-  raw=response.read(2*1024*1024+1)
- require(len(raw)<=2*1024*1024,'TCGplayer response too large')
- return json.loads(raw)
-
-def tcgplayer_token():
- global TCGPLAYER_TOKEN
- public_key=os.getenv('TCGPLAYER_PUBLIC_KEY','').strip()
- private_key=os.getenv('TCGPLAYER_PRIVATE_KEY','').strip()
- if not public_key or not private_key: raise TCGplayerNotConfigured()
- with TCGPLAYER_LOCK:
-  if TCGPLAYER_TOKEN and time.monotonic()<TCGPLAYER_TOKEN[1]:
-   return TCGPLAYER_TOKEN[0]
-  data=urlencode({'grant_type':'client_credentials','client_id':public_key,'client_secret':private_key}).encode()
-  result=tcgplayer_json('/token',data=data)
-  token=result['access_token']
-  TCGPLAYER_TOKEN=(token,time.monotonic()+int(result['expires_in'])-60)
-  return token
-
-def tcgplayer_results(path,token):
- result=tcgplayer_json('/v1.39.0'+path,token=token)
- require(result.get('success') is True and isinstance(result.get('results'),list),'TCGplayer request failed')
- return result['results']
+@lru_cache(maxsize=768)
+def tcgcsv_group_prices(group_id,cache_window):
+ global TCGCSV_LAST_REQUEST
+ # Space request starts while allowing several responses to download concurrently.
+ with TCGCSV_LOCK:
+  time.sleep(max(0,TCGCSV_LAST_REQUEST+.25-time.monotonic()))
+  TCGCSV_LAST_REQUEST=time.monotonic()
+ try:
+  result=remote_json(f'{TCGCSV_URL}/{group_id}/prices',timeout=7)
+ except ValueError as error:
+  if isinstance(error.__cause__,HTTPError) and error.__cause__.code==404: return {}
+  raise
+ require(result.get('success') is True and isinstance(result.get('results'),list),'TCGCSV prices unavailable')
+ prices={}
+ for quote in result['results']:
+  prices.setdefault(quote['productId'],[]).append((quote['subTypeName'],market_cents(quote.get('marketPrice'))))
+ return prices
 
 def scryfall_tcgplayer_products(name):
  products={}
@@ -169,51 +165,37 @@ def scryfall_tcgplayer_products(name):
    for key in ('tcgplayer_id','tcgplayer_etched_id'):
     product_id=card.get(key)
     if isinstance(product_id,int) and product_id>0:
-     # Shared products can have SKUs in several languages. Prefer the English link.
+     # Prefer the English card link when printings share a product ID.
      if product_id not in products or card.get('lang')=='en':
-      products[product_id]={'set':card['set_name'],'number':card['collector_number'],'url':card['scryfall_uri']}
+      products[product_id]={
+       'set':card['set_name'],'number':card['collector_number'],'url':card['scryfall_uri'],
+       'set_code':card['set'],'etched':key=='tcgplayer_etched_id',
+      }
   if not result['has_more']: return products
   time.sleep(.12)
  raise ValueError('Too many pages of card printings')
 
-def tcgplayer_market_price(sku_id,token):
- try:
-  results=tcgplayer_results(f'/pricing/marketprices/{sku_id}',token)
- except HTTPError as error:
-  if error.code==404: return None
-  raise
- for quote in results:
-  if quote.get('productConditionId')==sku_id:
-   return market_cents(quote.get('price'))
- return None
-
 @lru_cache(maxsize=128)
 def cached_upgrade_prices(name,cache_window):
- token=tcgplayer_token()
  products=scryfall_tcgplayer_products(name)
  if not products: return {'rows':[]}
- conditions,finishes,languages=(
-  {item[id_key]:item['name'] for item in tcgplayer_results('/catalog/categories/1/'+category,token)}
-  for category,id_key in [('conditions','conditionId'),('printings','printingId'),('languages','languageId')]
- )
- def product_skus(product_id):
-  return tcgplayer_results(f'/catalog/products/{product_id}/skus',token)
- skus={}
- for product_id,variants in zip(products,TCGPLAYER_WORKERS.map(product_skus,products)):
-  for variant in variants:
-   skus[variant['skuId']]={
-    **products[product_id],
-    'condition':conditions[variant['conditionId']],
-    'finish':finishes[variant['printingId']],
-    'language':languages[variant['languageId']],
-   }
- prices=TCGPLAYER_WORKERS.map(lambda sku_id:tcgplayer_market_price(sku_id,token),skus)
- rows=[{**row,'cents':cents} for row,cents in zip(skus.values(),prices)]
+ groups=scryfall_tcgplayer_groups(cache_window)
+ group_ids={groups[product['set_code']] for product in products.values() if product['set_code'] in groups}
+ prices={}
+ for group_prices in TCGCSV_WORKERS.map(lambda group_id:tcgcsv_group_prices(group_id,cache_window),sorted(group_ids)):
+  prices.update(group_prices)
+ rows=[]
+ for product_id,product in products.items():
+  quotes=prices.get(product_id) or [('',None)]
+  for subtype,cents in quotes:
+   finish='Etched Foil' if product['etched'] else {'Normal':'Nonfoil'}.get(subtype,subtype)
+   rows.append({'set':product['set'],'number':product['number'],'url':product['url'],
+                'market_url':f'https://www.tcgplayer.com/product/{product_id}','finish':finish,'cents':cents})
  rows.sort(key=lambda row:(row['cents'] is None,row['cents'] or 0))
  return {'rows':rows}
 
 def upgrade_prices(name):
- return cached_upgrade_prices(name,int(time.monotonic()//300))
+ return cached_upgrade_prices(name,int(time.monotonic()//3600))
 
 def deck_commanders(data):
  return list(dict.fromkeys(c['name'] for c in (data.get('commander') or []) if c.get('name')))
@@ -582,8 +564,6 @@ class Handler(BaseHTTPRequestHandler):
    if not 2<=len(name)<=200: return self.reply(400,{'error':'Invalid card name'})
    try:
     prices=upgrade_prices(name)
-   except TCGplayerNotConfigured:
-    return self.reply(503,{'error':'TCGplayer API credentials are required for Market Price lookup.'})
    except (URLError,TimeoutError,ValueError,KeyError,TypeError):
     return self.reply(502,{'error':'TCGplayer Market Prices are unavailable.'})
    return self.reply(200,prices)
