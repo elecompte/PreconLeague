@@ -100,10 +100,10 @@ def commander_info(name):
  return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
 CATALOG_LOCK=threading.Lock()
 CATALOG_PATH=Path(DB).parent/'precons.json'
-def remote_json(url,limit=8*1024*1024):
+def remote_json(url,limit=8*1024*1024,timeout=20):
  req=Request(url,headers={'User-Agent':'PreconLeague/1.2 (league dashboard)','Accept':'application/json'})
  try:
-  with urlopen(req,timeout=20) as response:
+  with urlopen(req,timeout=timeout) as response:
    raw=response.read(limit+1)
   require(len(raw)<=limit,'Catalog response too large')
   return json.loads(raw)
@@ -468,6 +468,17 @@ class Handler(BaseHTTPRequestHandler):
     attach_discord(c,data['players'],admin,pid)
     backfill_art(c,data['players'])
     self.reply(200,data)
+  elif p=='/api/card-autocomplete':
+   with closing(connect()) as c:
+    if not self.admin(c): return self.reply(403,{'error':'Administrator login required'})
+   name=parse_qs(urlparse(self.path).query).get('q',[''])[0].strip()
+   if len(name)<2: return self.reply(200,{'cards':[]})
+   if len(name)>200: return self.reply(400,{'error':'Card name is too long'})
+   try:
+    result=remote_json('https://api.scryfall.com/cards/autocomplete?'+urlencode({'q':name}),limit=65536,timeout=5)
+   except ValueError:
+    return self.reply(502,{'error':'Card search is temporarily unavailable'})
+   return self.reply(200,{'cards':result['data'][:10]})
   elif p in ('/api/precons','/api/precon-detail','/api/commander-art'):
    with closing(connect()) as c:
     if not self.admin(c) and self.player_id(c) is None: return self.reply(403,{'error':'Login required'})
