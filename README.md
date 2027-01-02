@@ -70,3 +70,9 @@ The sign-in dialog now uses active player cards with cached commander artwork, a
 Administrators can edit exact signed points per achievement and player in the game details matrix. Tap the suggested award to toggle it, adjust by one point or type an exact value. The total updates before saving. Historical rule values and existing scores are retained until edited. Explicit point overrides survive PodMetrics re-sync, even for participation/win scoring; the recorded game winner is independent of the points awarded. Manual adjustments remain available. No schema migration is needed.
 
 Achievement frequency is configurable under Admin → League settings. Once-per-game awards are limited to one occurrence per player; repeatable awards multiply their recorded point value by the number earned (0–100). Participation and victory are once-per-game scoring; recorded winners remain independent. Existing rules without a frequency default to repeatable, except participation/victory. Older custom point values remain unchanged until that cell is edited. Manual adjustment remains unrestricted by achievement frequency.
+
+### Upgrade pricing
+
+Selecting a suggested card in **Card added** fills **Cost ($)** with the lowest available USD market price. **View printing prices** lists paper printings and finishes, and each priced row can replace the cost. The cost can also be edited directly.
+
+Scryfall supplies per-printing prices by default. Set `JUSTTCG_API_KEY` in Dockhand or `.env` to include condition-specific JustTCG prices, including Damaged when quoted. The app falls back to Scryfall if condition pricing is missing or unavailable. Prices are market estimates and exclude shipping and tax.

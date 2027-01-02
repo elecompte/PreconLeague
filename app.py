@@ -2,10 +2,11 @@ import os, sqlite3, json, secrets, hmac, hashlib, time, re, threading, tempfile,
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urlencode, parse_qs, quote
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 import struct
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from contextlib import closing
 DB=os.getenv('DB_PATH','/data/league.db'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); PORT=int(os.getenv('PORT','8080'))
 if not PASSWORD: raise SystemExit('Set ADMIN_PASSWORD before starting')
@@ -100,14 +101,77 @@ def commander_info(name):
  return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
 CATALOG_LOCK=threading.Lock()
 CATALOG_PATH=Path(DB).parent/'precons.json'
-def remote_json(url,limit=8*1024*1024,timeout=20):
- req=Request(url,headers={'User-Agent':'PreconLeague/1.2 (league dashboard)','Accept':'application/json'})
+def remote_json(url,limit=8*1024*1024,timeout=20,headers=None):
+ req=Request(url,headers={'User-Agent':'PreconLeague/1.2 (league dashboard)','Accept':'application/json',**(headers or {})})
  try:
   with urlopen(req,timeout=timeout) as response:
    raw=response.read(limit+1)
   require(len(raw)<=limit,'Catalog response too large')
   return json.loads(raw)
  except (URLError,TimeoutError,ValueError) as e: raise ValueError('Card or deck catalog unavailable. Please retry or enter details manually.') from e
+def market_cents(value):
+ try:
+  amount=Decimal(str(value))
+  if amount.is_finite() and amount>0:
+   return max(1,int((amount*100).quantize(Decimal('1'))))
+ except InvalidOperation:
+  pass
+ return None
+
+def scryfall_printing_prices(name):
+ for page in range(1,101):
+  query=urlencode({'q':'!"'+name.replace('"','')+'" game:paper','unique':'prints','include_multilingual':'true','page':page})
+  try:
+   result=remote_json('https://api.scryfall.com/cards/search?'+query,timeout=7)
+  except ValueError as error:
+   if page==1 and isinstance(error.__cause__,HTTPError) and error.__cause__.code==404: return
+   raise
+  for card in result['data']:
+   for finish,key in [('Nonfoil','usd'),('Foil','usd_foil'),('Etched','usd_etched')]:
+    if finish.lower() not in card.get('finishes',[]): continue
+    yield {'id':card['id'],'set':card['set_name'],'number':card['collector_number'],'language':card.get('lang','').upper(),
+           'finish':finish,'condition':'','cents':market_cents(card['prices'].get(key)),
+           'source':'Scryfall','url':card['scryfall_uri']}
+  if not result['has_more']: return
+  time.sleep(.12)
+ raise ValueError('Too many pages of card printings')
+
+def condition_prices(name,key,printing_urls):
+ offset=0
+ while True:
+  query=urlencode({'game':'magic-the-gathering','q':name,'limit':20,'offset':offset,'include_price_history':'false','include_statistics':'false'})
+  result=remote_json('https://api.justtcg.com/v1/cards?'+query,timeout=7,headers={'x-api-key':key})
+  for card in result['data'] or []:
+   if card['name'].casefold()!=name.casefold(): continue
+   url=printing_urls.get(card.get('scryfallId'))
+   if not url:
+    url='https://scryfall.com/search?'+urlencode({'q':'!"'+name.replace('"','')+'"'})
+   for variant in card.get('variants',[]):
+    cents=market_cents(variant.get('price'))
+    if cents is not None:
+     yield {'set':card.get('set_name') or card['set'],'number':card.get('number',''),
+            'language':variant.get('language') or 'EN','finish':variant['printing'],
+            'condition':variant['condition'],'cents':cents,'source':'JustTCG','url':url}
+  meta=result.get('meta') or {}
+  limit=meta.get('limit',0)
+  if not result['data'] or not meta.get('hasMore') or not limit: return
+  offset+=limit
+
+def upgrade_prices(name):
+ rows=list(scryfall_printing_prices(name))
+ key=os.getenv('JUSTTCG_API_KEY','').strip()
+ conditions='unconfigured'
+ if key:
+  try:
+   printing_urls={row['id']:row['url'] for row in rows}
+   by_condition=list(condition_prices(name,key,printing_urls))
+   rows.extend(by_condition)
+   conditions='available' if by_condition else 'missing'
+  except ValueError:
+   conditions='unavailable'
+ rows.sort(key=lambda row:(row['cents'] is None,row['cents'] or 0))
+ return {'rows':rows,'conditions':conditions}
+
 def deck_commanders(data):
  return list(dict.fromkeys(c['name'] for c in (data.get('commander') or []) if c.get('name')))
 def enrich_catalog(decks):
@@ -468,6 +532,16 @@ class Handler(BaseHTTPRequestHandler):
     attach_discord(c,data['players'],admin,pid)
     backfill_art(c,data['players'])
     self.reply(200,data)
+  elif p=='/api/upgrade-prices':
+   with closing(connect()) as c:
+    if not self.admin(c): return self.reply(403,{'error':'Administrator login required'})
+   name=parse_qs(urlparse(self.path).query).get('name',[''])[0].strip()
+   if not 2<=len(name)<=200: return self.reply(400,{'error':'Invalid card name'})
+   try:
+    prices=upgrade_prices(name)
+   except ValueError:
+    return self.reply(502,{'error':'Market prices unavailable'})
+   return self.reply(200,prices)
   elif p=='/api/card-autocomplete':
    with closing(connect()) as c:
     if not self.admin(c): return self.reply(403,{'error':'Administrator login required'})
