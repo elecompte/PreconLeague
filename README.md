@@ -73,6 +73,6 @@ Achievement frequency is configurable under Admin → League settings. Once-per-
 
 ### Upgrade pricing
 
-Selecting a suggested card in **Card added** fills **Cost ($)** with the lowest available USD market price. **View printing prices** lists paper printings and finishes, and each priced row can replace the cost. The cost can also be edited directly.
+Selecting a suggested card in **Card added** fills **Cost ($)** with the lowest available TCGplayer Market Price in USD. **View printing prices** lists paper printings and finishes, and each priced row can replace the cost. The cost can also be edited directly.
 
-Scryfall supplies per-printing prices by default. Set `JUSTTCG_API_KEY` in Dockhand or `.env` to include condition-specific JustTCG prices, including Damaged when quoted. The app falls back to Scryfall if condition pricing is missing or unavailable. Prices are market estimates and exclude shipping and tax.
+Set `TCGPLAYER_PUBLIC_KEY` and `TCGPLAYER_PRIVATE_KEY` in Dockhand or `.env` using existing TCGplayer developer credentials. Scryfall identifies printings and their TCGplayer product IDs. All prices come from TCGplayer Market Price by SKU, including Damaged when a quote exists. Results are cached for up to five minutes. If the API is unconfigured or unavailable, look up the TCGplayer Market Price and enter it manually.

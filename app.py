@@ -8,6 +8,8 @@ import struct
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 DB=os.getenv('DB_PATH','/data/league.db'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); PORT=int(os.getenv('PORT','8080'))
 if not PASSWORD: raise SystemExit('Set ADMIN_PASSWORD before starting')
 Path(DB).parent.mkdir(parents=True,exist_ok=True)
@@ -101,8 +103,8 @@ def commander_info(name):
  return (card['name'],art,card.get('scryfall_uri',''),card.get('artist') or face.get('artist',''))
 CATALOG_LOCK=threading.Lock()
 CATALOG_PATH=Path(DB).parent/'precons.json'
-def remote_json(url,limit=8*1024*1024,timeout=20,headers=None):
- req=Request(url,headers={'User-Agent':'PreconLeague/1.2 (league dashboard)','Accept':'application/json',**(headers or {})})
+def remote_json(url,limit=8*1024*1024,timeout=20):
+ req=Request(url,headers={'User-Agent':'PreconLeague/1.2 (league dashboard)','Accept':'application/json'})
  try:
   with urlopen(req,timeout=timeout) as response:
    raw=response.read(limit+1)
@@ -118,59 +120,100 @@ def market_cents(value):
   pass
  return None
 
-def scryfall_printing_prices(name):
+TCGPLAYER_API='https://api.tcgplayer.com'
+TCGPLAYER_LOCK=threading.Lock()
+TCGPLAYER_TOKEN=None
+TCGPLAYER_WORKERS=ThreadPoolExecutor(max_workers=8,thread_name_prefix='tcgplayer')
+
+class TCGplayerNotConfigured(ValueError):
+ pass
+
+def tcgplayer_json(path,token=None,data=None):
+ req=Request(TCGPLAYER_API+path,data=data,headers={'Accept':'application/json','User-Agent':'PreconLeague/1.2 (league dashboard)'})
+ if token: req.add_unredirected_header('Authorization','Bearer '+token)
+ if data is not None: req.add_header('Content-Type','application/x-www-form-urlencoded')
+ with build_opener(NoArtRedirect()).open(req,timeout=7) as response:
+  raw=response.read(2*1024*1024+1)
+ require(len(raw)<=2*1024*1024,'TCGplayer response too large')
+ return json.loads(raw)
+
+def tcgplayer_token():
+ global TCGPLAYER_TOKEN
+ public_key=os.getenv('TCGPLAYER_PUBLIC_KEY','').strip()
+ private_key=os.getenv('TCGPLAYER_PRIVATE_KEY','').strip()
+ if not public_key or not private_key: raise TCGplayerNotConfigured()
+ with TCGPLAYER_LOCK:
+  if TCGPLAYER_TOKEN and time.monotonic()<TCGPLAYER_TOKEN[1]:
+   return TCGPLAYER_TOKEN[0]
+  data=urlencode({'grant_type':'client_credentials','client_id':public_key,'client_secret':private_key}).encode()
+  result=tcgplayer_json('/token',data=data)
+  token=result['access_token']
+  TCGPLAYER_TOKEN=(token,time.monotonic()+int(result['expires_in'])-60)
+  return token
+
+def tcgplayer_results(path,token):
+ result=tcgplayer_json('/v1.39.0'+path,token=token)
+ require(result.get('success') is True and isinstance(result.get('results'),list),'TCGplayer request failed')
+ return result['results']
+
+def scryfall_tcgplayer_products(name):
+ products={}
  for page in range(1,101):
   query=urlencode({'q':'!"'+name.replace('"','')+'" game:paper','unique':'prints','include_multilingual':'true','page':page})
   try:
    result=remote_json('https://api.scryfall.com/cards/search?'+query,timeout=7)
   except ValueError as error:
-   if page==1 and isinstance(error.__cause__,HTTPError) and error.__cause__.code==404: return
+   if page==1 and isinstance(error.__cause__,HTTPError) and error.__cause__.code==404: return products
    raise
   for card in result['data']:
-   for finish,key in [('Nonfoil','usd'),('Foil','usd_foil'),('Etched','usd_etched')]:
-    if finish.lower() not in card.get('finishes',[]): continue
-    yield {'id':card['id'],'set':card['set_name'],'number':card['collector_number'],'language':card.get('lang','').upper(),
-           'finish':finish,'condition':'','cents':market_cents(card['prices'].get(key)),
-           'source':'Scryfall','url':card['scryfall_uri']}
-  if not result['has_more']: return
+   for key in ('tcgplayer_id','tcgplayer_etched_id'):
+    product_id=card.get(key)
+    if isinstance(product_id,int) and product_id>0:
+     # Shared products can have SKUs in several languages. Prefer the English link.
+     if product_id not in products or card.get('lang')=='en':
+      products[product_id]={'set':card['set_name'],'number':card['collector_number'],'url':card['scryfall_uri']}
+  if not result['has_more']: return products
   time.sleep(.12)
  raise ValueError('Too many pages of card printings')
 
-def condition_prices(name,key,printing_urls):
- offset=0
- while True:
-  query=urlencode({'game':'magic-the-gathering','q':name,'limit':20,'offset':offset,'include_price_history':'false','include_statistics':'false'})
-  result=remote_json('https://api.justtcg.com/v1/cards?'+query,timeout=7,headers={'x-api-key':key})
-  for card in result['data'] or []:
-   if card['name'].casefold()!=name.casefold(): continue
-   url=printing_urls.get(card.get('scryfallId'))
-   if not url:
-    url='https://scryfall.com/search?'+urlencode({'q':'!"'+name.replace('"','')+'"'})
-   for variant in card.get('variants',[]):
-    cents=market_cents(variant.get('price'))
-    if cents is not None:
-     yield {'set':card.get('set_name') or card['set'],'number':card.get('number',''),
-            'language':variant.get('language') or 'EN','finish':variant['printing'],
-            'condition':variant['condition'],'cents':cents,'source':'JustTCG','url':url}
-  meta=result.get('meta') or {}
-  limit=meta.get('limit',0)
-  if not result['data'] or not meta.get('hasMore') or not limit: return
-  offset+=limit
+def tcgplayer_market_price(sku_id,token):
+ try:
+  results=tcgplayer_results(f'/pricing/marketprices/{sku_id}',token)
+ except HTTPError as error:
+  if error.code==404: return None
+  raise
+ for quote in results:
+  if quote.get('productConditionId')==sku_id:
+   return market_cents(quote.get('price'))
+ return None
+
+@lru_cache(maxsize=128)
+def cached_upgrade_prices(name,cache_window):
+ token=tcgplayer_token()
+ products=scryfall_tcgplayer_products(name)
+ if not products: return {'rows':[]}
+ conditions,finishes,languages=(
+  {item[id_key]:item['name'] for item in tcgplayer_results('/catalog/categories/1/'+category,token)}
+  for category,id_key in [('conditions','conditionId'),('printings','printingId'),('languages','languageId')]
+ )
+ def product_skus(product_id):
+  return tcgplayer_results(f'/catalog/products/{product_id}/skus',token)
+ skus={}
+ for product_id,variants in zip(products,TCGPLAYER_WORKERS.map(product_skus,products)):
+  for variant in variants:
+   skus[variant['skuId']]={
+    **products[product_id],
+    'condition':conditions[variant['conditionId']],
+    'finish':finishes[variant['printingId']],
+    'language':languages[variant['languageId']],
+   }
+ prices=TCGPLAYER_WORKERS.map(lambda sku_id:tcgplayer_market_price(sku_id,token),skus)
+ rows=[{**row,'cents':cents} for row,cents in zip(skus.values(),prices)]
+ rows.sort(key=lambda row:(row['cents'] is None,row['cents'] or 0))
+ return {'rows':rows}
 
 def upgrade_prices(name):
- rows=list(scryfall_printing_prices(name))
- key=os.getenv('JUSTTCG_API_KEY','').strip()
- conditions='unconfigured'
- if key:
-  try:
-   printing_urls={row['id']:row['url'] for row in rows}
-   by_condition=list(condition_prices(name,key,printing_urls))
-   rows.extend(by_condition)
-   conditions='available' if by_condition else 'missing'
-  except ValueError:
-   conditions='unavailable'
- rows.sort(key=lambda row:(row['cents'] is None,row['cents'] or 0))
- return {'rows':rows,'conditions':conditions}
+ return cached_upgrade_prices(name,int(time.monotonic()//300))
 
 def deck_commanders(data):
  return list(dict.fromkeys(c['name'] for c in (data.get('commander') or []) if c.get('name')))
@@ -411,7 +454,7 @@ def sync_game(c,d):
   c.execute('INSERT INTO game_imports VALUES(?,?,?)',(key,gid,json.dumps(meta)))
  return {'ok':True,'game_id':gid,'updated':bool(existing)}
 def discord_json(url,data=None,headers=None):
- req=Request(url,data=data,headers={'User-Agent':'PreconLeague/1.5','Accept':'application/json',**(headers or {})})
+ req=Request(url,data=data,headers={'User-Agent':'PreconLeague/1.5','Accept':'application/json'})
  with build_opener(NoArtRedirect()).open(req,timeout=15) as response:
   return json.loads(response.read(1024*1024))
 def discord_avatar(user):
@@ -539,8 +582,10 @@ class Handler(BaseHTTPRequestHandler):
    if not 2<=len(name)<=200: return self.reply(400,{'error':'Invalid card name'})
    try:
     prices=upgrade_prices(name)
-   except ValueError:
-    return self.reply(502,{'error':'Market prices unavailable'})
+   except TCGplayerNotConfigured:
+    return self.reply(503,{'error':'TCGplayer API credentials are required for Market Price lookup.'})
+   except (URLError,TimeoutError,ValueError,KeyError,TypeError):
+    return self.reply(502,{'error':'TCGplayer Market Prices are unavailable.'})
    return self.reply(200,prices)
   elif p=='/api/card-autocomplete':
    with closing(connect()) as c:
