@@ -15,7 +15,9 @@ if not PASSWORD: raise SystemExit('Set ADMIN_PASSWORD before starting')
 Path(DB).parent.mkdir(parents=True,exist_ok=True)
 def connect():
  c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
-DEFAULT={'name':'Commander Precon League','weeks':8,'budget':10,'cardLimit':5,'rollover':True,'rules':'Start with an unmodified Commander precon.\nWeek 1: no upgrades.\nStarting week 2, upgrades are allowed within the weekly limits.\nFollow normal Commander legality.\nNo new Game Changers or intentional two-card infinite combos.','scoring':[{'id':'play','name':'Participation','points':2},{'id':'win','name':'Win','points':3},{'id':'sport','name':'Sportsmanship','points':2}]}
+LEGACY_STOCK_RULE='Week 1: no upgrades.\nStarting week 2, upgrades are allowed within the weekly limits.'
+UPGRADE_RULE='Upgrades are allowed from Week 1 within the weekly limits.'
+DEFAULT={'name':'Commander Precon League','weeks':8,'budget':10,'cardLimit':5,'rollover':True,'rules':'Start with an unmodified Commander precon.\n'+UPGRADE_RULE+'\nFollow normal Commander legality.\nNo new Game Changers or intentional two-card infinite combos.','scoring':[{'id':'play','name':'Participation','points':2},{'id':'win','name':'Win','points':3},{'id':'sport','name':'Sportsmanship','points':2}]}
 with closing(connect()) as c, c:
  c.executescript('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, deck TEXT NOT NULL, link TEXT NOT NULL DEFAULT ""); CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, week INTEGER NOT NULL, date TEXT NOT NULL, notes TEXT NOT NULL, results TEXT NOT NULL); CREATE TABLE IF NOT EXISTS upgrades(id INTEGER PRIMARY KEY, player INTEGER REFERENCES players(id), week INTEGER NOT NULL, added TEXT NOT NULL, removed TEXT NOT NULL, cost INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY);')
  columns={r['name'] for r in c.execute('PRAGMA table_info(players)')}
@@ -24,6 +26,10 @@ with closing(connect()) as c, c:
  if 'active' not in columns: c.execute('ALTER TABLE players ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
  c.executescript('CREATE TABLE IF NOT EXISTS accounts(player_id INTEGER PRIMARY KEY REFERENCES players(id), username TEXT NOT NULL UNIQUE COLLATE NOCASE, salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS login_sessions(token TEXT PRIMARY KEY, player_id INTEGER REFERENCES players(id), expires INTEGER NOT NULL); DELETE FROM login_sessions WHERE expires < '+str(int(time.time()))+'; DELETE FROM sessions;')
  c.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
+ saved=json.loads(c.execute('SELECT data FROM settings WHERE id=1').fetchone()[0])
+ if LEGACY_STOCK_RULE in saved.get('rules',''):
+  saved['rules']=saved['rules'].replace(LEGACY_STOCK_RULE,UPGRADE_RULE)
+  c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(saved),))
 with closing(connect()) as c, c:
  c.execute("CREATE TABLE IF NOT EXISTS game_imports(source_key TEXT PRIMARY KEY, game_id INTEGER NOT NULL UNIQUE REFERENCES games(id) ON DELETE CASCADE, metadata TEXT NOT NULL)")
 with closing(connect()) as c, c:
@@ -70,14 +76,13 @@ def integer(v,lo,hi):
 def validate_week_allowances(overrides,weeks):
  require(isinstance(overrides,dict),'Invalid weekly allowances')
  for week,allowance in overrides.items():
-  require(isinstance(week,str) and week in {str(w) for w in range(2,weeks+1)},'Invalid allowance week')
+  require(isinstance(week,str) and week in {str(w) for w in range(1,weeks+1)},'Invalid allowance week')
   require(isinstance(allowance,dict) and set(allowance)<= {'budgetCents','cardLimit'},'Invalid weekly allowance')
   if 'budgetCents' in allowance: integer(allowance['budgetCents'],0,1000000)
   if 'cardLimit' in allowance: integer(allowance['cardLimit'],0,100)
  return {week:allowance for week,allowance in overrides.items() if allowance}
 
 def week_allowance(s,week):
- if week==1: return 0,0
  override=s.get('weekAllowances',{}).get(str(week),{})
  return override.get('budgetCents',s['budget']*100),override.get('cardLimit',s['cardLimit'])
 
@@ -95,7 +100,7 @@ def validate_upgrade_allowance(s,week,cost,recorded):
   return
  remaining=0
  last_week=max(week,max(spent,default=week))
- for w in range(2,last_week+1):
+ for w in range(1,last_week+1):
   remaining+=week_allowance(s,w)[0]-spent.get(w,0)
   if w==week or (w>week and cost>0):
    require(cost<=remaining,f'Week {w} upgrade budget exceeded')
@@ -769,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
      name=string(d['name'],100); require(name,'League name required'); integer(d['weeks'],1,52); integer(d['budget'],0,10000); integer(d['cardLimit'],0,100); require(type(d['rollover']) is bool,'Invalid rollover'); string(d['rules'],20000); require(isinstance(d['scoring'],list) and len(d['scoring'])<=50,'Invalid scoring'); ids=set()
      overrides=d.get('weekAllowances')
      if 'weekAllowances' not in d:
-      overrides={str(w):s.get('weekAllowances',{}).get(str(w),{}) for w in range(2,d['weeks']+1)}
+      overrides={str(w):s.get('weekAllowances',{}).get(str(w),{}) for w in range(1,d['weeks']+1)}
      d['weekAllowances']=validate_week_allowances(overrides,d['weeks'])
      for r in d['scoring']:
       require(string(r['id'],100) and r['id'] not in ids and r['id']!='__manual_points' and string(r['name'],100),'Invalid scoring rule'); ids.add(r['id']); integer(r['points'],-100,100); require(r.get('frequency','repeatable') in ('once','repeatable'),'Invalid achievement frequency'); r['frequency']=achievement_type(r)
@@ -828,7 +833,7 @@ class Handler(BaseHTTPRequestHandler):
       row['total']=sum(award_total(a) for a in row['awards'])
      c.execute('UPDATE games SET results=? WHERE id=?',(json.dumps(results),gid))
     elif p=='/api/upgrade':
-     pid=integer(d['player'],1,10**9); week=integer(d['week'],2,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player')
+     pid=integer(d['player'],1,10**9); week=integer(d['week'],1,s['weeks']); cost=integer(d['cost'],0,1000000); added=string(d['added'],200); removed=string(d['removed'],200); require(added and removed,'Both cards required'); require(c.execute('SELECT 1 FROM players WHERE id=? AND active=1',(pid,)).fetchone(),'Unknown or inactive player')
      recorded=c.execute('SELECT week,cost FROM upgrades WHERE player=?',(pid,)).fetchall()
      validate_upgrade_allowance(s,week,cost,recorded)
      c.execute('INSERT INTO upgrades(player,week,added,removed,cost) VALUES(?,?,?,?,?)',(pid,week,added,removed,cost))

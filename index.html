@@ -88,14 +88,13 @@ button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-off
 'use strict';let S,tab='Standings';const $=id=>document.getElementById(id);const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const money=c=>'$'+(c/100).toFixed(2);const player=id=>S.players.find(p=>p.id===id)?.name||'Unknown';const field=(label,name,type='text',value='',extra='')=>`<label>${esc(label)}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;const weeks=(start=1)=>Array.from({length:Math.max(0,S.settings.weeks-start+1)},(_,i)=>`<option value="${i+start}">Week ${i+start}</option>`).join('');const activePlayers=()=>S.players.filter(p=>p.active!==0);const players=()=>activePlayers().map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('');const table=(headers,rows)=>`<div class="tablewrap"><table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')||`<tr><td colspan="${headers.length}">Nothing recorded yet.</td></tr>`}</tbody></table></div>`;const tr=arr=>'<tr>'+arr.map(x=>`<td>${x}</td>`).join('')+'</tr>';const del=(type,id)=>S.admin?`<button class="danger" onclick="removeRecord('${type}',${id})">Delete</button>`:'';
 async function api(path,data){let r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let j;try{j=await r.json()}catch(e){throw Error('Server returned an invalid response (HTTP '+r.status+'). Check PreconLeague container logs.')}if(!r.ok)throw Error(j.error||'Request failed');return j}async function load(){let r=await fetch('/api/state');if(!r.ok)throw Error('Unable to load league');S=await r.json();render()}async function act(path,data){$('error').textContent='';try{await api(path,data);await load()}catch(e){$('error').textContent=e.message}}function bind(id,fn){let f=$(id);if(f)f.onsubmit=e=>{e.preventDefault();fn(new FormData(f),f)}}async function removeRecord(type,id){if(confirm('Delete this record?'))await act('delete-'+type,{id})}function selectTab(t){tab=t;render();window.scrollTo({top:0,behavior:'instant'})}function artUrl(url){return /^\/art\/[0-9a-f]{64}\.jpg$/.test(url||'')?url:''}
 function weekAllowance(week){
- if(week===1)return {budgetCents:0,cardLimit:0};
  const s=S.settings,override=s.weekAllowances?.[week];
  return {budgetCents:override?.budgetCents??s.budget*100,cardLimit:override?.cardLimit??s.cardLimit};
 }
 function playerAllowance(id,week){
  const rollover=S.settings.rollover;
  let budget=0,spent=0,used=0;
- for(let w=rollover?2:week;w<=week;w++)budget+=weekAllowance(w).budgetCents;
+ for(let w=rollover?1:week;w<=week;w++)budget+=weekAllowance(w).budgetCents;
  for(const upgrade of S.upgrades){
   if(upgrade.player!==id)continue;
   if(upgrade.week===week)used++;
@@ -304,7 +303,7 @@ function bindUpgradeForm(form){
   bindUpgradeCard(field,field.contains(added)?lookup:undefined);
  });
 }
-function upgrades(){let s=S.settings;return `${S.admin&&s.weeks>1?`<section><h2>Record a card swap</h2><form id="upgradeForm"><div class="fields"><label>Player<select name="player" required>${players()}</select></label><label>Week<select name="week">${weeks(2)}</select></label>${upgradeCardField('Card added','added')}${upgradeCardField('Card removed','removed')}<div>${field('Cost ($)','cost','number','0','min="0" step="0.01" required aria-describedby="upgradePriceStatus"')}<small id="upgradePriceStatus" class="muted" role="status"></small><button id="viewUpgradePrices" type="button" hidden>View printing prices</button></div></div><button class="primary">Record upgrade</button></form></section><dialog id="upgradePrices" aria-labelledby="upgradePriceTitle"><div class="line"><h2 id="upgradePriceTitle"></h2><form method="dialog"><button>Close</button></form></div><p class="muted">TCGplayer product-level Market Price in USD. Updated daily via TCGCSV.</p><p class="muted">This product uses TCGplayer data but is not endorsed or certified by TCGplayer.</p><div id="upgradePriceRows"></div></dialog>`:''}<section><h2>Upgrade allowance</h2><label>View week<select id="budgetWeek">${weeks()}</select></label><div id="budgetRows"></div><p class="muted">${s.rollover?'Unused money carries forward.':'Unused money does not carry forward.'} Card swap limits reset each week. Week 1 is stock.</p></section><section><h2>Upgrade history</h2>${table(['Week','Player','Added','Removed','Cost',...(S.admin?['Action']:[])],S.upgrades.slice().reverse().map(u=>tr([u.week,esc(player(u.player)),`<a target="_blank" rel="noopener" href="https://scryfall.com/search?q=${encodeURIComponent('!"'+u.added+'"')}">${esc(u.added)}</a>`,`<a target="_blank" rel="noopener" href="https://scryfall.com/search?q=${encodeURIComponent('!"'+u.removed+'"')}">${esc(u.removed)}</a>`,money(u.cost),...(S.admin?[del('upgrade',u.id)]:[])])))}</section>`}function budgetRows(){
+function upgrades(){let s=S.settings;return `${S.admin?`<section><h2>Record a card swap</h2><form id="upgradeForm"><div class="fields"><label>Player<select name="player" required>${players()}</select></label><label>Week<select name="week">${weeks()}</select></label>${upgradeCardField('Card added','added')}${upgradeCardField('Card removed','removed')}<div>${field('Cost ($)','cost','number','0','min="0" step="0.01" required aria-describedby="upgradePriceStatus"')}<small id="upgradePriceStatus" class="muted" role="status"></small><button id="viewUpgradePrices" type="button" hidden>View printing prices</button></div></div><button class="primary">Record upgrade</button></form></section><dialog id="upgradePrices" aria-labelledby="upgradePriceTitle"><div class="line"><h2 id="upgradePriceTitle"></h2><form method="dialog"><button>Close</button></form></div><p class="muted">TCGplayer product-level Market Price in USD. Updated daily via TCGCSV.</p><p class="muted">This product uses TCGplayer data but is not endorsed or certified by TCGplayer.</p><div id="upgradePriceRows"></div></dialog>`:''}<section><h2>Upgrade allowance</h2><label>View week<select id="budgetWeek">${weeks()}</select></label><div id="budgetRows"></div><p class="muted">${s.rollover?'Unused money carries forward.':'Unused money does not carry forward.'} Card swap limits reset each week.</p></section><section><h2>Upgrade history</h2>${table(['Week','Player','Added','Removed','Cost',...(S.admin?['Action']:[])],S.upgrades.slice().reverse().map(u=>tr([u.week,esc(player(u.player)),`<a target="_blank" rel="noopener" href="https://scryfall.com/search?q=${encodeURIComponent('!"'+u.added+'"')}">${esc(u.added)}</a>`,`<a target="_blank" rel="noopener" href="https://scryfall.com/search?q=${encodeURIComponent('!"'+u.removed+'"')}">${esc(u.removed)}</a>`,money(u.cost),...(S.admin?[del('upgrade',u.id)]:[])])))}</section>`}function budgetRows(){
  const week=Number($('budgetWeek').value);
  $('budgetRows').innerHTML=table(['Player','Cards used / limit','Spent','Remaining budget'],activePlayers().map(p=>{
   const {used,limit,spent,remaining}=playerAllowance(p.id,week);
@@ -314,21 +313,21 @@ function upgrades(){let s=S.settings;return `${S.admin&&s.weeks>1?`<section><h2>
 function allowanceSchedule(){
  return table(['Week','New budget per player','Swaps per player'],Array.from({length:S.settings.weeks},(_,index)=>{
   const week=index+1,{budgetCents,cardLimit}=weekAllowance(week);
-  return tr([week===1?'Week 1 · Stock':`Week ${week}`,money(budgetCents),cardLimit]);
+  return tr([`Week ${week}`,money(budgetCents),cardLimit]);
  }));
 }
 function allowanceEditor(){
- const rows=Array.from({length:51},(_,index)=>{
-  const week=index+2,override=S.settings.weekAllowances?.[week]||{};
+ const rows=Array.from({length:52},(_,index)=>{
+  const week=index+1,override=S.settings.weekAllowances?.[week]||{};
   const budget=override.budgetCents==null?'':(override.budgetCents/100).toFixed(2);
   return `<tr data-allowance-week="${week}"><th scope="row">Week ${week}</th><td><input aria-label="Week ${week} budget in dollars" name="weekBudget" type="number" min="0" max="10000" step="0.01" placeholder="Default" value="${esc(budget)}"></td><td><input aria-label="Week ${week} swap limit" name="weekSwaps" type="number" min="0" max="100" step="1" placeholder="Default" value="${esc(override.cardLimit??'')}"></td></tr>`;
  });
- return `<details id="weekAllowancesEditor" class="weekly-allowances" open><summary>Weekly upgrade limits</summary><p class="muted">Week 1 is stock. Leave a field blank to use its default. Enter 0 to set that week's allowance to zero.</p><div class="tablewrap"><table><thead><tr><th>Week</th><th>Budget ($)</th><th>Swaps</th></tr></thead><tbody>${rows.join('')}</tbody></table></div></details>`;
+ return `<details id="weekAllowancesEditor" class="weekly-allowances" open><summary>Weekly upgrade limits</summary><p class="muted">Leave a field blank to use its default. Enter 0 to set that week's allowance to zero.</p><div class="tablewrap"><table><thead><tr><th>Week</th><th>Budget ($)</th><th>Swaps</th></tr></thead><tbody>${rows.join('')}</tbody></table></div></details>`;
 }
 function updateAllowanceEditor(form){
  const weeks=form.elements.weeks.valueAsNumber;
  const editor=$('weekAllowancesEditor');
- editor.hidden=!(weeks>=2&&weeks<=52);
+ editor.hidden=!(weeks>=1&&weeks<=52);
  for(const row of editor.querySelectorAll('[data-allowance-week]')){
   row.hidden=editor.hidden||Number(row.dataset.allowanceWeek)>weeks;
   for(const input of row.querySelectorAll('input'))input.disabled=row.hidden;
